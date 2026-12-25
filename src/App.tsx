@@ -127,6 +127,7 @@ export default function App() {
   const gyroBaseRef = useRef<{ beta: number; gamma: number } | null>(null);
   const lastLocalShotAtRef = useRef(0);
   const lastEmptyClickAtRef = useRef(0);
+  const lastHeartbeatAtRef = useRef(0);
   const timeOffsetRef = useRef(0);
   const fireHeldRef = useRef(false);
   const prevPvpReloadingRef = useRef(false);
@@ -1007,6 +1008,20 @@ export default function App() {
           regenerating: sim.regenerating,
         });
 
+        if (
+          !pausedRef.current &&
+          !sim.gameOver &&
+          sim.hp > 0 &&
+          sim.hp / Math.max(1, sim.maxHp) <= 0.42
+        ) {
+          const ratio = sim.hp / Math.max(1, sim.maxHp);
+          const intervalMs = Math.max(540, 540 + (ratio / 0.42) * 560);
+          if (nowMs - lastHeartbeatAtRef.current >= intervalMs) {
+            lastHeartbeatAtRef.current = nowMs;
+            soundEngine.playHeartbeat(1 - ratio / 0.42 + 0.3);
+          }
+        }
+
         hudSyncTimer += dt;
         if (hudSyncTimer >= 0.09) {
           hudSyncTimer = 0;
@@ -1106,6 +1121,17 @@ export default function App() {
           alive: me?.alive ?? true,
           regenerating: Boolean(me?.regenerating),
         });
+
+        const pvpHp = me?.hp ?? 100;
+        const pvpMaxHp = Math.max(1, me?.maxHp ?? 100);
+        if (!pausedRef.current && me?.alive && pvpHp > 0 && pvpHp / pvpMaxHp <= 0.42) {
+          const ratio = pvpHp / pvpMaxHp;
+          const intervalMs = Math.max(540, 540 + (ratio / 0.42) * 560);
+          if (nowMs - lastHeartbeatAtRef.current >= intervalMs) {
+            lastHeartbeatAtRef.current = nowMs;
+            soundEngine.playHeartbeat(1 - ratio / 0.42 + 0.3);
+          }
+        }
       }
     };
 

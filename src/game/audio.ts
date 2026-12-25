@@ -372,12 +372,70 @@ class SoundEngine {
   public playIncomingHit(eliminated = false): void {
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       try {
-        navigator.vibrate(eliminated ? [140, 50, 220] : [90]);
+        navigator.vibrate(eliminated ? [160, 50, 260] : [95, 28, 45]);
       } catch {
         // ignore
       }
     }
-    this.makeSubPunch(eliminated ? 140 : 180, 34, eliminated ? 0.35 : 0.18, eliminated ? 0.45 : 0.3);
+    const bus = this.getBus();
+    if (!bus) return;
+    const { ctx, out } = bus;
+    const now = ctx.currentTime;
+
+    // Layer 1: heavy visceral body impact thud
+    this.makeSubPunch(eliminated ? 128 : 175, eliminated ? 26 : 36, eliminated ? 0.56 : 0.24, eliminated ? 0.52 : 0.36);
+    if (this.pinkBuffer) {
+      this.makeNoiseLayer(
+        this.pinkBuffer,
+        0,
+        eliminated ? 0.52 : 0.22,
+        'lowpass',
+        eliminated ? 480 : 620,
+        90,
+        0.7,
+        eliminated ? 0.72 : 0.52,
+        eliminated ? 0.35 : 0.14,
+      );
+    }
+
+    // Layer 2: sharp armor/flesh snap crack so every hit reads immediately like a real FPS
+    if (this.noiseBuffer) {
+      this.makeNoiseLayer(
+        this.noiseBuffer,
+        0,
+        eliminated ? 0.12 : 0.068,
+        'bandpass',
+        eliminated ? 1400 : 2100,
+        420,
+        1.1,
+        eliminated ? 0.62 : 0.44,
+        0.1,
+      );
+    }
+
+    // Layer 3: muffled ear-ring / shock sting (stronger and longer on elimination/death)
+    const ringOsc = ctx.createOscillator();
+    const ringGain = ctx.createGain();
+    ringOsc.type = 'sine';
+    ringOsc.frequency.setValueAtTime(eliminated ? 1850 : 2580, now);
+    ringOsc.frequency.exponentialRampToValueAtTime(eliminated ? 980 : 2100, now + (eliminated ? 1.15 : 0.26));
+    ringGain.gain.setValueAtTime(0.0001, now);
+    ringGain.gain.linearRampToValueAtTime(eliminated ? 0.1 : 0.042, now + 0.015);
+    ringGain.gain.exponentialRampToValueAtTime(0.0001, now + (eliminated ? 1.2 : 0.28));
+    ringOsc.connect(ringGain).connect(out);
+    ringOsc.start(now);
+    ringOsc.stop(now + (eliminated ? 1.25 : 0.3));
+
+    if (eliminated) {
+      // Dramatic low flatline drop when killed
+      this.makeSubPunch(82, 24, 0.9, 0.42, 0.18);
+    }
+  }
+
+  public playHeartbeat(intensity = 0.6): void {
+    const vol = Math.max(0.05, Math.min(0.32, intensity * 0.28));
+    this.makeSubPunch(62, 34, 0.14, vol, 0);
+    this.makeSubPunch(54, 30, 0.16, vol * 0.72, 0.19);
   }
 
   public playElimination(): void {

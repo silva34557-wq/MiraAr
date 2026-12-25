@@ -295,59 +295,9 @@ function drawArDrones(ctx: CanvasRenderingContext2D, state: RenderFrameState): v
   }
 }
 
-function drawPvpTargetLocks(ctx: CanvasRenderingContext2D, state: RenderFrameState): void {
-  const { allTargets, target, width: w, height: h, pvpMode } = state;
-  if (pvpMode !== 'color_ar' || allTargets.length === 0) return;
-
-  for (const t of allTargets) {
-    const isPrimary = target?.id === t.id;
-    const bx = t.x * w;
-    const by = t.y * h;
-    const bw = Math.max(48, t.w * w);
-    const bh = Math.max(66, t.h * h);
-    const isCrit = isPrimary && t.crosshairHit === 'crit';
-    const isBody = isPrimary && t.crosshairHit === 'body';
-    const color = isCrit ? '#FF5A1F' : isBody ? '#10D68E' : t.colorHex || '#F3F5F7';
-
-    drawCornerBrackets(
-      ctx,
-      bx,
-      by,
-      bw,
-      bh,
-      Math.min(24, Math.min(bw, bh) * 0.25),
-      color,
-      isCrit ? 3 : isPrimary ? 2.4 : 1.7,
-    );
-
-    if (isPrimary) {
-      const critX = t.headX * w;
-      const critY = t.headY * h;
-      const critR = Math.max(10, t.headR * Math.min(w, h) * 0.92);
-      ctx.save();
-      ctx.strokeStyle = isCrit ? '#FF5A1F' : 'rgba(243, 245, 247, 0.58)';
-      ctx.lineWidth = isCrit ? 2.2 : 1.5;
-      ctx.beginPath();
-      ctx.arc(critX, critY, critR, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    const modeTag = t.source === 'ai' ? 'IA' : 'COR';
-    const tag = isCrit
-      ? `CRÍTICO · ${t.distanceM.toFixed(1)}m`
-      : isBody
-        ? `ALVO · ${t.distanceM.toFixed(1)}m`
-        : `${t.label} [${modeTag}] · ${t.distanceM.toFixed(1)}m`;
-    ctx.save();
-    ctx.font = '600 12px "JetBrains Mono", monospace';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
-    ctx.fillText(tag, bx + 2, Math.max(20, by - 7));
-    ctx.fillStyle = color;
-    ctx.fillText(tag, bx + 1, Math.max(19, by - 8));
-    ctx.restore();
-  }
+function drawPvpTargetLocks(_ctx: CanvasRenderingContext2D, _state: RenderFrameState): void {
+  // Intentionally transparent so the live camera feed stays completely unobstructed;
+  // hybrid AI/color person detection continues running for hit registration and reticle feedback.
 }
 
 function drawReticle(ctx: CanvasRenderingContext2D, state: RenderFrameState): void {
