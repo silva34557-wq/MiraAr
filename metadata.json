@@ -1,0 +1,6 @@
+{
+  "name": "MiraAR",
+  "description": "Jogo de tiro em realidade aumentada com a câmera do celular para duelar pessoalmente em tempo real ou treinar contra alvos holográficos.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
