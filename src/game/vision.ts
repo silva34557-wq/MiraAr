@@ -1,5 +1,10 @@
 import type { HitQuality, VestColorId, VestColorPreset } from '../shared/protocol';
 import { VEST_COLORS } from '../shared/protocol';
+import {
+  PersonDetector,
+  type DetectedPersonBox,
+  type PersonDetectorStatus,
+} from './personDetector';
 
 export interface CustomColorTarget {
   h: number;
@@ -21,8 +26,10 @@ export interface DetectedTarget {
   id: string | null;
   label: string;
   colorHex: string;
-  /** Whether a credible target cluster is locked in the frame */
+  /** Whether a credible target cluster or human silhouette is locked in the frame */
   locked: boolean;
+  /** Whether this lock comes from neural person detection ('ai') or color fallback ('color') */
+  source: 'ai' | 'color';
   /** Normalized bounding box [0..1] in visible display coordinates */
   x: number;
   y: number;
@@ -31,11 +38,15 @@ export interface DetectedTarget {
   /** Normalized center of mass [0..1] */
   cx: number;
   cy: number;
+  /** Normalized head critical zone center & radius */
+  headX: number;
+  headY: number;
+  headR: number;
   /** Density / confidence 0..1 */
   confidence: number;
   /** Estimated distance in meters */
   distanceM: number;
-  /** Hit quality if shot fires straight through center crosshair (0.5, 0.5) */
+  /** Hit quality if shot fires straight through active crosshair (aimX, aimY) */
   crosshairHit: HitQuality;
   /** Whether crosshair itself lands on matching pixels */
   centerMatchRatio: number;
@@ -88,18 +99,24 @@ const EMPTY_TARGET: DetectedTarget = {
   label: '',
   colorHex: '#FF5A1F',
   locked: false,
+  source: 'color',
   x: 0.35,
   y: 0.25,
   w: 0.3,
   h: 0.5,
   cx: 0.5,
   cy: 0.5,
+  headX: 0.5,
+  headY: 0.32,
+  headR: 0.055,
   confidence: 0,
   distanceM: 5,
   crosshairHit: 'miss',
   centerMatchRatio: 0,
   motionScore: 0,
 };
+
+const HIT_GRACE_MS = 180;
 
 export class ArVisionTracker {
   private canvas: HTMLCanvasElement;
@@ -108,9 +125,13 @@ export class ArVisionTracker {
   private sampleH = 72;
   private prevLuma: Uint8Array | null = null;
   private smoothedMap = new Map<string, SmoothedBox>();
+  private aiSmoothedMap = new Map<string, SmoothedBox>();
   private lastProcessTime = 0;
   private lastPrimary: DetectedTarget = { ...EMPTY_TARGET };
   private lastAll: DetectedTarget[] = [];
+  private lastValidHit: { target: DetectedTarget; timestamp: number } | null = null;
+  private lastAiSeenAt = 0;
+  private personDetector = new PersonDetector();
 
   constructor() {
     this.canvas = document.createElement('canvas');
@@ -121,6 +142,18 @@ export class ArVisionTracker {
       throw new Error('Could not initialize offscreen vision canvas');
     }
     this.ctx = context;
+  }
+
+  public ensurePersonDetector(): void {
+    this.personDetector.ensureLoaded();
+  }
+
+  public getDetectorStatus(): PersonDetectorStatus {
+    return this.personDetector.getStatus();
+  }
+
+  public dispose(): void {
+    this.personDetector.dispose();
   }
 
   /**
@@ -179,7 +212,7 @@ export class ArVisionTracker {
       sy = (vh - sh) * 0.5;
     }
 
-    // Step 2: apply optical zoom centered on frame (matching CSS scale())
+    // Step 2: apply residual digital zoom centered on frame (matching CSS scale())
     const zoom = Math.max(1, opticalZoom || 1);
     if (zoom > 1.001) {
       const zsw = sw / zoom;
@@ -215,7 +248,7 @@ export class ArVisionTracker {
     this.drawVideoExactCrop(video, displayW, displayH, opticalZoom, mirrored);
     const img = this.ctx.getImageData(0, 0, this.sampleW, this.sampleH).data;
 
-    const half = 5;
+    const half = 6;
     const cx = Math.floor(this.sampleW / 2);
     const cy = Math.floor(this.sampleH / 2);
 
@@ -253,16 +286,152 @@ export class ArVisionTracker {
     const avgS = sSum / count;
     const avgV = vSum / count;
 
-    // Adaptive tolerance handles outdoor sun/shadow shifts much better
-    const hTol = avgS < 0.24 ? 26 : 19;
+    // Generous adaptive tolerance handles indoor shadow shifts & dark/neutral shirts
+    const hTol = avgS < 0.28 ? 32 : 22;
     return {
       h: avgH,
       hTol,
-      sMin: Math.max(0.14, avgS * 0.48),
-      vMin: Math.max(0.14, avgV * 0.40),
+      sMin: Math.max(0.08, avgS * 0.42),
+      vMin: Math.max(0.08, avgV * 0.35),
       hex: rgbToHex(sumR / count, sumG / count, sumB / count),
       label: 'Calibrada',
     };
+  }
+
+  /**
+   * Measures how well pixels inside a person's torso region match a candidate's vest/calibrated color.
+   */
+  private scoreTorsoColorMatch(
+    box: DetectedPersonBox,
+    preset: VestColorPreset | CustomColorTarget,
+    hArr: Float32Array,
+    sArr: Float32Array,
+    vArr: Float32Array,
+    sw: number,
+    sh: number,
+  ): number {
+    const x0 = Math.max(0, Math.floor((box.x + box.w * 0.16) * sw));
+    const x1 = Math.min(sw - 1, Math.ceil((box.x + box.w * 0.84) * sw));
+    const y0 = Math.max(0, Math.floor((box.y + box.h * 0.22) * sh));
+    const y1 = Math.min(sh - 1, Math.ceil((box.y + box.h * 0.66) * sh));
+    let total = 0;
+    let hits = 0;
+    for (let y = y0; y <= y1; y += 2) {
+      for (let x = x0; x <= x1; x += 2) {
+        total++;
+        const idx = y * sw + x;
+        if (sArr[idx] >= preset.sMin && vArr[idx] >= preset.vMin && hueDistance(hArr[idx], preset.h) <= preset.hTol) {
+          hits++;
+        }
+      }
+    }
+    return total > 0 ? hits / total : 0;
+  }
+
+  /**
+   * Converts neural person detections into smoothed tactical targets with generous close-range hitboxes.
+   */
+  private buildTargetsFromPersons(
+    persons: DetectedPersonBox[],
+    candidates: TargetCandidate[],
+    hArr: Float32Array,
+    sArr: Float32Array,
+    vArr: Float32Array,
+    sw: number,
+    sh: number,
+    aimX: number,
+    aimY: number,
+    distanceZoom: number,
+    motionScore: number,
+  ): DetectedTarget[] {
+    // Match persons to candidate opponents by torso color when multiple players are in the room
+    const usedCandIds = new Set<string>();
+    const results: DetectedTarget[] = [];
+
+    persons.forEach((p, idx) => {
+      let chosen: TargetCandidate = candidates[0];
+      let bestMatch = -1;
+
+      if (candidates.length > 1) {
+        for (const cand of candidates) {
+          if (usedCandIds.has(cand.id) && usedCandIds.size < candidates.length) continue;
+          const preset = cand.customTarget ?? VEST_COLORS[cand.vestColor];
+          const score = this.scoreTorsoColorMatch(p, preset, hArr, sArr, vArr, sw, sh);
+          if (score > bestMatch) {
+            bestMatch = score;
+            chosen = cand;
+          }
+        }
+        usedCandIds.add(chosen.id);
+      }
+
+      const trackKey = `ai_${idx}_${chosen.id}`;
+      let smooth = this.aiSmoothedMap.get(trackKey);
+      if (!smooth) {
+        smooth = { x: p.x, y: p.y, w: p.w, h: p.h, cx: p.cx, cy: p.cy, confidence: p.score, locked: true };
+        this.aiSmoothedMap.set(trackKey, smooth);
+      } else {
+        const lerp = 0.56;
+        smooth.x += (p.x - smooth.x) * lerp;
+        smooth.y += (p.y - smooth.y) * lerp;
+        smooth.w += (p.w - smooth.w) * lerp;
+        smooth.h += (p.h - smooth.h) * lerp;
+        smooth.cx += (p.cx - smooth.cx) * lerp;
+        smooth.cy += (p.cy - smooth.cy) * lerp;
+        smooth.confidence += (p.score - smooth.confidence) * 0.4;
+        smooth.locked = true;
+      }
+
+      // Standing human height (~1.72m) gives reliable distance across close, mid, and sniper zoom ranges
+      const apparentH = Math.max(0.025, smooth.h / Math.max(1, distanceZoom));
+      const distanceM = Math.max(1.5, Math.min(60, Number((1.72 / apparentH).toFixed(1))));
+
+      // Head / upper chest critical zone (top 22% of human bounding box)
+      const headX = smooth.cx;
+      const headY = Math.max(0.04, smooth.y + smooth.h * 0.14);
+      const headR = Math.max(0.048, Math.min(0.18, Math.min(smooth.w * 0.34, smooth.h * 0.15)));
+
+      // Forgiving hitbox padding ensures face-to-face shots never miss due to hand recoil
+      const padX = Math.max(0.045, smooth.w * 0.1);
+      const padY = Math.max(0.045, smooth.h * 0.06);
+      const inBody =
+        aimX >= smooth.x - padX &&
+        aimX <= smooth.x + smooth.w + padX &&
+        aimY >= smooth.y - padY &&
+        aimY <= smooth.y + smooth.h + padY;
+
+      const headDist = Math.hypot(aimX - headX, (aimY - headY) * 1.05);
+      const inCrit = headDist <= headR * 1.08;
+
+      let crosshairHit: HitQuality = 'miss';
+      if (inCrit) crosshairHit = 'crit';
+      else if (inBody) crosshairHit = 'body';
+
+      const preset = chosen.customTarget ?? VEST_COLORS[chosen.vestColor];
+      results.push({
+        id: chosen.id,
+        label: chosen.name,
+        colorHex: preset.hex,
+        locked: true,
+        source: 'ai',
+        x: smooth.x,
+        y: smooth.y,
+        w: smooth.w,
+        h: smooth.h,
+        cx: smooth.cx,
+        cy: smooth.cy,
+        headX,
+        headY,
+        headR,
+        confidence: smooth.confidence,
+        distanceM,
+        crosshairHit,
+        centerMatchRatio: inBody ? 1 : 0,
+        motionScore,
+      });
+    });
+
+    return results;
   }
 
   public processMulti(
@@ -274,6 +443,8 @@ export class ArVisionTracker {
     mirrored: boolean,
     nowMs: number,
     totalZoom?: number,
+    aimX = 0.5,
+    aimY = 0.5,
   ): { primary: DetectedTarget; all: DetectedTarget[] } {
     const distanceZoom = totalZoom ?? opticalZoom;
     if (!video || video.readyState < 2 || video.videoWidth === 0 || candidates.length === 0) {
@@ -300,9 +471,9 @@ export class ArVisionTracker {
     const vArr = new Float32Array(pixelCount);
     const luma = new Uint8Array(pixelCount);
 
-    const cxIdx = sw * 0.5;
-    const cyIdx = sh * 0.5;
-    const centerRadius = Math.max(7, Math.round(Math.min(sw, sh) * 0.095));
+    const cxIdx = sw * aimX;
+    const cyIdx = sh * aimY;
+    const centerRadius = Math.max(8, Math.round(Math.min(sw, sh) * 0.11));
     let centerMotion = 0;
     let centerTotal = 0;
 
@@ -322,7 +493,7 @@ export class ArVisionTracker {
 
         if (Math.abs(x - cxIdx) <= centerRadius && Math.abs(y - cyIdx) <= centerRadius) {
           centerTotal++;
-          if (this.prevLuma && Math.abs(lum - this.prevLuma[pIdx]) > 18) {
+          if (this.prevLuma && Math.abs(lum - this.prevLuma[pIdx]) > 16) {
             centerMotion++;
           }
         }
@@ -331,11 +502,52 @@ export class ArVisionTracker {
     this.prevLuma = luma;
     const motionScore = centerTotal > 0 ? Math.min(1, (centerMotion / centerTotal) * 3.2) : 0;
 
+    // LAYER 1: Real-time neural person detection (works on ANY shirt/skin/lighting!)
+    const aiPersons = this.personDetector.detect(video, displayW, displayH, opticalZoom, mirrored, nowMs);
+    if (aiPersons.length > 0) {
+      this.lastAiSeenAt = nowMs;
+      const aiResults = this.buildTargetsFromPersons(
+        aiPersons,
+        candidates,
+        hArr,
+        sArr,
+        vArr,
+        sw,
+        sh,
+        aimX,
+        aimY,
+        distanceZoom,
+        motionScore,
+      );
+      aiResults.sort((a, b) => {
+        const rank = (t: DetectedTarget) => {
+          if (t.crosshairHit === 'crit') return 3;
+          if (t.crosshairHit === 'body') return 2;
+          return 1;
+        };
+        const rb = rank(b) - rank(a);
+        if (rb !== 0) return rb;
+        return Math.hypot(a.cx - aimX, a.cy - aimY) - Math.hypot(b.cx - aimX, b.cy - aimY);
+      });
+      this.lastAll = aiResults;
+      this.lastPrimary = aiResults[0] ?? { ...EMPTY_TARGET };
+      if (this.lastPrimary.crosshairHit !== 'miss') {
+        this.lastValidHit = { target: { ...this.lastPrimary }, timestamp: nowMs };
+      }
+      return { primary: this.lastPrimary, all: this.lastAll };
+    }
+
+    // Brief AI hold window (~240ms) keeps lock steady if a hand shake blurs one frame
+    if (this.personDetector.getStatus() === 'ready' && nowMs - this.lastAiSeenAt < 240 && this.lastAll.length > 0 && this.lastAll[0].source === 'ai') {
+      return { primary: this.lastPrimary, all: this.lastAll };
+    }
+
+    // LAYER 2: Hardened color/vest cluster fallback (close-range bug fixed!)
     const gridW = sw >= sh ? 16 : 12;
     const gridH = sw >= sh ? 12 : 16;
     const cellW = sw / gridW;
     const cellH = sh / gridH;
-    const minCellHits = Math.max(4, Math.round((sw * sh) / (gridW * gridH) * 0.1));
+    const minCellHits = Math.max(4, Math.round(((sw * sh) / (gridW * gridH)) * 0.09));
 
     const results: DetectedTarget[] = [];
 
@@ -367,8 +579,9 @@ export class ArVisionTracker {
         this.smoothedMap.set(cand.id, smooth);
       }
 
-      // Reject background walls/sky (> 68% of screen matching same hue)
-      if (totalMatches > pixelCount * 0.68 || totalMatches < Math.max(12, minCellHits * 2)) {
+      // Only reject nearly uniform solid-hue walls (> 92% with zero motion); allow face-to-face close-ups!
+      const isFlatWall = totalMatches > pixelCount * 0.92 && motionScore < 0.06;
+      if (isFlatWall || totalMatches < Math.max(10, minCellHits * 2)) {
         smooth.locked = false;
         smooth.confidence *= 0.7;
         results.push({
@@ -376,31 +589,35 @@ export class ArVisionTracker {
           label: cand.name,
           colorHex: preset.hex,
           locked: false,
+          source: 'color',
           x: smooth.x,
           y: smooth.y,
           w: smooth.w,
           h: smooth.h,
           cx: smooth.cx,
           cy: smooth.cy,
+          headX: smooth.cx,
+          headY: smooth.y + smooth.h * 0.18,
+          headR: 0.055,
           confidence: smooth.confidence,
-          distanceM: 6,
-          crosshairHit: centerRatio >= 0.28 && totalMatches <= pixelCount * 0.68 ? 'body' : 'miss',
+          distanceM: 5,
+          crosshairHit: !isFlatWall && centerRatio >= 0.22 ? 'body' : 'miss',
           centerMatchRatio: centerRatio,
           motionScore,
         });
         continue;
       }
 
-      // Find best dense cluster near crosshair
+      // Find best dense cluster near active crosshair
       let bestCell = -1;
       let bestScore = 0;
       for (let gy = 0; gy < gridH; gy++) {
         for (let gx = 0; gx < gridW; gx++) {
           const c = cellCounts[gy * gridW + gx];
           if (c < minCellHits) continue;
-          const dx = (gx + 0.5) / gridW - 0.5;
-          const dy = (gy + 0.5) / gridH - 0.5;
-          const distPenalty = Math.max(0.5, 1 - Math.hypot(dx, dy) * 0.75);
+          const dx = (gx + 0.5) / gridW - aimX;
+          const dy = (gy + 0.5) / gridH - aimY;
+          const distPenalty = Math.max(0.48, 1 - Math.hypot(dx, dy) * 0.75);
           const score = c * distPenalty;
           if (score > bestScore) {
             bestScore = score;
@@ -417,15 +634,19 @@ export class ArVisionTracker {
           label: cand.name,
           colorHex: preset.hex,
           locked: false,
+          source: 'color',
           x: smooth.x,
           y: smooth.y,
           w: smooth.w,
           h: smooth.h,
           cx: smooth.cx,
           cy: smooth.cy,
+          headX: smooth.cx,
+          headY: smooth.y + smooth.h * 0.18,
+          headR: 0.055,
           confidence: smooth.confidence,
-          distanceM: 6,
-          crosshairHit: centerRatio >= 0.24 ? 'body' : 'miss',
+          distanceM: 5,
+          crosshairHit: centerRatio >= 0.2 ? 'body' : 'miss',
           centerMatchRatio: centerRatio,
           motionScore,
         });
@@ -466,7 +687,7 @@ export class ArVisionTracker {
         for (const [nx, ny] of neighbors) {
           if (nx < 0 || ny < 0 || nx >= gridW || ny >= gridH) continue;
           const ni = ny * gridW + nx;
-          if (!visited[ni] && cellCounts[ni] >= Math.max(3, Math.floor(minCellHits * 0.75))) {
+          if (!visited[ni] && cellCounts[ni] >= Math.max(3, Math.floor(minCellHits * 0.72))) {
             visited[ni] = 1;
             queue.push(ni);
           }
@@ -478,63 +699,56 @@ export class ArVisionTracker {
       const rawW = Math.max(0.06, (maxGX - minGX + 1) / gridW);
       const rawH = Math.max(0.08, (maxGY - minGY + 1) / gridH);
 
-      // Penalize very flat horizontal stripes (cars, curbs, banners)
-      const blobArea = rawW * rawH;
-      const aspectPenalty = rawW > rawH * 2.4 ? 0.55 : 1;
-      const tooHuge = blobArea > 0.72;
-
+      const aspectPenalty = rawW > rawH * 2.6 ? 0.55 : 1;
       const rawCX = sumWeight > 0 ? sumX / (sumWeight * gridW) : rawX + rawW * 0.5;
       const rawCY = sumWeight > 0 ? sumY / (sumWeight * gridH) : rawY + rawH * 0.5;
 
-      const lerp = smooth.locked ? 0.36 : 0.72;
+      const lerp = smooth.locked ? 0.42 : 0.75;
       smooth.x += (rawX - smooth.x) * lerp;
       smooth.y += (rawY - smooth.y) * lerp;
       smooth.w += (rawW - smooth.w) * lerp;
       smooth.h += (rawH - smooth.h) * lerp;
       smooth.cx += (rawCX - smooth.cx) * lerp;
       smooth.cy += (rawCY - smooth.cy) * lerp;
-      smooth.locked = !tooHuge;
+      smooth.locked = true;
       const targetConf = Math.min(1, (sumWeight / (minCellHits * 9)) * aspectPenalty);
       smooth.confidence += (targetConf - smooth.confidence) * 0.35;
 
-      // Account for total zoom (hardware + digital) when estimating physical distance in meters
       const apparentH = Math.max(0.025, smooth.h / Math.max(1, distanceZoom));
       const distanceM = Math.max(1.5, Math.min(60, Number((1.55 / apparentH).toFixed(1))));
 
-      // Hit zone check at center crosshair (0.5, 0.5)
-      const padX = Math.max(0.028, smooth.w * 0.14);
-      const padY = Math.max(0.032, smooth.h * 0.14);
+      const padX = Math.max(0.04, smooth.w * 0.16);
+      const padY = Math.max(0.04, smooth.h * 0.14);
       const inBody =
-        !tooHuge &&
-        0.5 >= smooth.x - padX &&
-        0.5 <= smooth.x + smooth.w + padX &&
-        0.5 >= smooth.y - padY &&
-        0.5 <= smooth.y + smooth.h + padY;
+        aimX >= smooth.x - padX &&
+        aimX <= smooth.x + smooth.w + padX &&
+        aimY >= smooth.y - padY &&
+        aimY <= smooth.y + smooth.h + padY;
 
-      // Upper torso / head zone (fair critical area, no belly-shot shortcut!)
-      const critY = Math.max(0.08, smooth.y + smooth.h * 0.18);
-      const critDx = Math.abs(0.5 - smooth.cx);
-      const critDy = Math.abs(0.5 - critY);
-      const inCrit =
-        !tooHuge &&
-        critDx <= Math.max(0.048, smooth.w * 0.25) &&
-        critDy <= Math.max(0.055, smooth.h * 0.22);
+      const headX = smooth.cx;
+      const headY = Math.max(0.06, smooth.y + smooth.h * 0.18);
+      const headR = Math.max(0.05, Math.min(0.16, smooth.w * 0.28));
+      const inCrit = Math.hypot(aimX - headX, (aimY - headY) * 1.05) <= headR * 1.05;
 
       let crosshairHit: HitQuality = 'miss';
       if (inCrit) crosshairHit = 'crit';
-      else if (inBody || (!tooHuge && centerRatio >= 0.2)) crosshairHit = 'body';
+      else if (inBody || centerRatio >= 0.16) crosshairHit = 'body';
 
       results.push({
         id: cand.id,
         label: cand.name,
         colorHex: preset.hex,
         locked: smooth.locked,
+        source: 'color',
         x: smooth.x,
         y: smooth.y,
         w: smooth.w,
         h: smooth.h,
         cx: smooth.cx,
         cy: smooth.cy,
+        headX,
+        headY,
+        headR,
         confidence: smooth.confidence,
         distanceM,
         crosshairHit,
@@ -543,7 +757,6 @@ export class ArVisionTracker {
       });
     }
 
-    // Choose best primary target: prioritize crit under crosshair -> body under crosshair -> locked closest to center
     results.sort((a, b) => {
       const rank = (t: DetectedTarget) => {
         if (t.crosshairHit === 'crit') return 3;
@@ -551,21 +764,33 @@ export class ArVisionTracker {
         if (t.locked) return 1;
         return 0;
       };
-      const ra = rank(a);
-      const rb = rank(b);
-      if (rb !== ra) return rb - ra;
-      const da = Math.hypot(a.cx - 0.5, a.cy - 0.5);
-      const db = Math.hypot(b.cx - 0.5, b.cy - 0.5);
-      return da - db;
+      const rb = rank(b) - rank(a);
+      if (rb !== 0) return rb;
+      return Math.hypot(a.cx - aimX, a.cy - aimY) - Math.hypot(b.cx - aimX, b.cy - aimY);
     });
 
     this.lastAll = results.filter((r) => r.locked);
     this.lastPrimary = results[0] ?? { ...EMPTY_TARGET };
+    if (this.lastPrimary.crosshairHit !== 'miss') {
+      this.lastValidHit = { target: { ...this.lastPrimary }, timestamp: nowMs };
+    }
     return { primary: this.lastPrimary, all: this.lastAll };
   }
 
   public getCurrent(): { primary: DetectedTarget; all: DetectedTarget[] } {
     return { primary: this.lastPrimary, all: this.lastAll };
+  }
+
+  /**
+   * Returns the current target lock or a brief 180ms grace lock so recoil/shutter blur
+   * at trigger pull doesn't drop a valid hit when firing face-to-face.
+   */
+  public getShotTarget(nowMs: number): DetectedTarget {
+    if (this.lastPrimary.crosshairHit !== 'miss') return this.lastPrimary;
+    if (this.lastValidHit && nowMs - this.lastValidHit.timestamp <= HIT_GRACE_MS) {
+      return this.lastValidHit.target;
+    }
+    return this.lastPrimary;
   }
 
   public getMotionScore(): number {

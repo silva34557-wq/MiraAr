@@ -14,6 +14,7 @@ import { useCamera } from './hooks/useCamera';
 import { useGameSocket } from './hooks/useGameSocket';
 import { soundEngine } from './game/audio';
 import { ArVisionTracker, type CustomColorTarget, type TargetCandidate } from './game/vision';
+import type { PersonDetectorStatus } from './game/personDetector';
 import { TrainingSimulation, type TrainingSnapshot } from './game/trainingEngine';
 import { WeaponStageCanvas, type WeaponStageHandle } from './components/WeaponStageCanvas';
 import { OpticOverlay } from './components/OpticOverlay';
@@ -90,6 +91,7 @@ export default function App() {
   const [optimisticPvpAmmo, setOptimisticPvpAmmo] = useState<number | null>(null);
   const [adsActive, setAdsActive] = useState(false);
   const [highZoom, setHighZoom] = useState(false);
+  const [detectorStatus, setDetectorStatus] = useState<PersonDetectorStatus>('idle');
   const adsActiveRef = useRef(adsActive);
   adsActiveRef.current = adsActive;
   const highZoomRef = useRef(highZoom);
@@ -389,9 +391,16 @@ export default function App() {
   // Countdown tick sound and HUD refresh
   useEffect(() => {
     if (screen !== 'pvp_playing' && screen !== 'training_playing') return;
+    if (screen === 'pvp_playing') {
+      visionRef.current?.ensurePersonDetector();
+    }
     const id = window.setInterval(() => {
       const now = Date.now();
       setClockTick(now);
+      if (visionRef.current) {
+        const st = visionRef.current.getDetectorStatus();
+        setDetectorStatus((prev) => (prev === st ? prev : st));
+      }
       if (screen === 'pvp_playing' && roomRef.current?.status === 'countdown') {
         const remSec = Math.ceil((roomRef.current.countdownEndsAt - (now + timeOffsetRef.current)) / 1000);
         if (remSec !== lastCountdownRef.current && remSec >= 0 && remSec <= 3) {
@@ -422,6 +431,12 @@ export default function App() {
       }
     };
   }, [screen]);
+
+  useEffect(() => {
+    return () => {
+      visionRef.current?.dispose();
+    };
+  }, []);
 
   // Clear held fire on window blur and block mobile long-press menus outside inputs
   useEffect(() => {
@@ -804,7 +819,7 @@ export default function App() {
             distanceM = visionRef.current?.getCurrent().primary.distanceM ?? spec.optimalRangeM;
           }
         } else if (visionRef.current) {
-          const detected = visionRef.current.getCurrent().primary;
+          const detected = visionRef.current.getShotTarget(now);
           hitQuality = detected.crosshairHit;
           if (detected.id && aliveOpponents.some((o) => o.id === detected.id)) {
             chosenTargetId = detected.id;
@@ -1013,6 +1028,7 @@ export default function App() {
           customTarget: opponents.length === 1 ? calibratedRef.current : null,
         }));
 
+        const aimY = adsActiveRef.current && spec.opticType !== 'none' ? 0.485 : 0.5;
         const visionOut =
           pvpMode === 'color_ar' && visionRef.current
             ? visionRef.current.processMulti(
@@ -1024,6 +1040,8 @@ export default function App() {
                 isMirroredRef.current,
                 nowMs,
                 getEffectiveZoom(myWeapon),
+                0.5,
+                aimY,
               )
             : { primary: null, all: [] };
 
@@ -1465,6 +1483,7 @@ export default function App() {
             muted={muted}
             killFeedText={killFeedText}
             isSimulatedCamera={camera.isSimulated}
+            detectorStatus={detectorStatus}
             adsActive={effectiveAds}
             onToggleAds={() => {
               if (activeSpec.opticType !== 'none') setAdsActive((v) => !v);

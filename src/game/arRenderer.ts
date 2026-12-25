@@ -321,20 +321,24 @@ function drawPvpTargetLocks(ctx: CanvasRenderingContext2D, state: RenderFrameSta
     );
 
     if (isPrimary) {
-      const critX = t.cx * w;
-      const critY = Math.max(by + 10, (t.y + t.h * 0.18) * h);
+      const critX = t.headX * w;
+      const critY = t.headY * h;
+      const critR = Math.max(10, t.headR * Math.min(w, h) * 0.92);
       ctx.save();
-      ctx.strokeStyle = isCrit ? '#FF5A1F' : 'rgba(243, 245, 247, 0.55)';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = isCrit ? '#FF5A1F' : 'rgba(243, 245, 247, 0.58)';
+      ctx.lineWidth = isCrit ? 2.2 : 1.5;
       ctx.beginPath();
-      ctx.arc(critX, critY, Math.max(8, bw * 0.13), 0, Math.PI * 2);
+      ctx.arc(critX, critY, critR, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
 
+    const modeTag = t.source === 'ai' ? 'IA' : 'COR';
     const tag = isCrit
       ? `CRÍTICO · ${t.distanceM.toFixed(1)}m`
-      : `${t.label} · ${t.distanceM.toFixed(1)}m`;
+      : isBody
+        ? `ALVO · ${t.distanceM.toFixed(1)}m`
+        : `${t.label} [${modeTag}] · ${t.distanceM.toFixed(1)}m`;
     ctx.save();
     ctx.font = '600 12px "JetBrains Mono", monospace';
     ctx.textAlign = 'left';

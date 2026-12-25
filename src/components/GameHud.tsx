@@ -49,6 +49,7 @@ interface GameHudProps {
   muted: boolean;
   killFeedText: string | null;
   isSimulatedCamera: boolean;
+  detectorStatus?: 'idle' | 'loading' | 'ready' | 'error';
   adsActive: boolean;
   onToggleAds: () => void;
   onFireStart: () => void;
@@ -102,6 +103,7 @@ export function GameHud({
   muted,
   killFeedText,
   isSimulatedCamera,
+  detectorStatus = 'idle',
   adsActive,
   onToggleAds,
   onFireStart,
@@ -274,6 +276,21 @@ export function GameHud({
               <Crosshair className="h-3.5 w-3.5" />
               <span>{calibratedHex ? 'Recalibrar rival' : 'Calibrar cor do rival'}</span>
             </button>
+            <span
+              className={`font-mono text-[11px] font-semibold text-shadow-optic ${
+                detectorStatus === 'ready'
+                  ? 'text-[#10D68E]'
+                  : detectorStatus === 'loading'
+                    ? 'text-[#FBBF24]'
+                    : 'text-[#B6C0CA]'
+              }`}
+            >
+              {detectorStatus === 'ready'
+                ? 'DETECÇÃO IA ATIVA'
+                : detectorStatus === 'loading'
+                  ? 'CARREGANDO IA...'
+                  : 'DETECÇÃO POR COR'}
+            </span>
           </div>
         )}
 
