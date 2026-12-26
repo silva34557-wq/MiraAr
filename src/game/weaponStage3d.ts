@@ -4,10 +4,14 @@ import type { WeaponId } from '../shared/protocol';
 import { createWeaponMaterialPack, type WeaponMaterialPack } from './weaponMaterials';
 import { buildAllWeapons, type WeaponRig } from './weaponModels';
 import { loadExternalWeaponRig } from './gltfWeaponLoader';
+import { FpsArmsRig } from './fpsArmsLoader';
 
 const EXTERNAL_WEAPON_MODELS: Partial<Record<WeaponId, { url: string; targetLength: number }>> = {
   pulse: { url: '/models/pulse.glb', targetLength: 0.28 },
+  smg: { url: '/models/smg.glb', targetLength: 0.54 },
   carbine: { url: '/models/carbine.glb', targetLength: 0.72 },
+  rifle: { url: '/models/rifle.glb', targetLength: 0.88 },
+  scatter: { url: '/models/scatter.glb', targetLength: 0.82 },
 };
 
 export interface WeaponStageInputState {
@@ -36,6 +40,8 @@ interface ShellInstance {
 // Pre-allocated math helpers outside render loop (zero per-frame GC)
 const _vec3A = new THREE.Vector3();
 const _vec3B = new THREE.Vector3();
+const _ikRightTarget = new THREE.Vector3();
+const _ikLeftTarget = new THREE.Vector3();
 const _targetColor = new THREE.Color();
 const _baseKeyColor = new THREE.Color(0xfff1dc);
 const _baseSkyColor = new THREE.Color(0xcce0f5);
@@ -118,6 +124,7 @@ export class WeaponStage3D {
   private readonly lightCtx: CanvasRenderingContext2D | null;
   private readonly isSoftwareGl: boolean;
   private readonly resizeObserver: ResizeObserver;
+  private fpsArms: FpsArmsRig | null = null;
 
   private activeWeapon: WeaponId = 'pulse';
   private recoilKick = 0;
@@ -211,7 +218,7 @@ export class WeaponStage3D {
     // Asynchronously upgrade weapons that have a real `.glb` 3D model in /public/models/
     (Object.entries(EXTERNAL_WEAPON_MODELS) as Array<[WeaponId, { url: string; targetLength: number }]>).forEach(
       ([id, cfg]) => {
-        void loadExternalWeaponRig(id, cfg.url, maxAniso, cfg.targetLength)
+        void loadExternalWeaponRig(id, cfg.url, maxAniso, cfg.targetLength, this.mats)
           .then((glbRig) => {
             if (this.disposed) {
               glbRig.dispose();
@@ -219,6 +226,10 @@ export class WeaponStage3D {
             }
             const prev = this.weapons[id];
             glbRig.root.visible = id === this.activeWeapon;
+            if (this.fpsArms) {
+              glbRig.leftHandGroup.visible = false;
+              if (glbRig.rightHandGroup) glbRig.rightHandGroup.visible = false;
+            }
             this.swayGroup.add(glbRig.root);
             this.swayGroup.remove(prev.root);
             prev.dispose();
@@ -232,6 +243,28 @@ export class WeaponStage3D {
           });
       },
     );
+
+    // Asynchronously load the single shared 47-bone rigged FPS gloved arms model
+    void FpsArmsRig.load('/models/fps_arms_gloved.glb', maxAniso)
+      .then((arms) => {
+        if (this.disposed) {
+          arms.dispose();
+          return;
+        }
+        this.fpsArms = arms;
+        this.swayGroup.add(arms.root);
+        (Object.keys(this.weapons) as WeaponId[]).forEach((id) => {
+          const wRig = this.weapons[id];
+          wRig.leftHandGroup.visible = false;
+          if (wRig.rightHandGroup) wRig.rightHandGroup.visible = false;
+        });
+        if (!this.isSoftwareGl) {
+          this.renderer.compile(this.scene, this.camera);
+        }
+      })
+      .catch((err) => {
+        console.warn('Mãos procedurais mantidas (falha ao carregar fps_arms_gloved.glb):', err);
+      });
 
     // Additive volumetric muzzle flash starburst billboard
     this.flashTex = createMuzzleFlashTexture();
@@ -414,7 +447,7 @@ export class WeaponStage3D {
     }
 
     // Spawn spinning 3D brass casing (or red 12G shotgun hull delayed slightly for pump)
-    const spawnDelayMs = weaponId === 'scatter' ? 300 : weaponId === 'rifle' ? 400 : 12;
+    const spawnDelayMs = weaponId === 'scatter' ? 300 : weaponId === 'rifle' ? 45 : 12;
     window.setTimeout(() => {
       if (!this.disposed) this.spawnCasing(weaponId);
     }, spawnDelayMs);
@@ -590,16 +623,50 @@ export class WeaponStage3D {
       }
     }
 
+    let pumpOffset = 0;
     if (rig.pumpGroup) {
       const pumpCycle =
         tShot > 0.16 && tShot < 0.54 ? Math.sin(((tShot - 0.16) / 0.38) * Math.PI) * 0.088 : 0;
-      rig.pumpGroup.position.z = rig.defaultPumpZ + Math.max(pumpCycle, actionBackZ);
-    } else if (!rig.isExternalGlb) {
+      pumpOffset = Math.max(pumpCycle, actionBackZ);
+      if (rig.pumpAxisLocal && rig.defaultPumpPos) {
+        rig.pumpGroup.position
+          .copy(rig.defaultPumpPos)
+          .addScaledVector(rig.pumpAxisLocal, pumpOffset);
+      } else {
+        rig.pumpGroup.position.z = rig.defaultPumpZ + pumpOffset;
+      }
+      if (rig.isExternalGlb) {
+        rig.leftHandGroup.position.set(
+          rig.defaultLeftHandPos.x + leftOffX,
+          rig.defaultLeftHandPos.y + leftOffY,
+          rig.defaultLeftHandPos.z + pumpOffset,
+        );
+      }
+    } else {
       rig.leftHandGroup.position.set(
         rig.defaultLeftHandPos.x + leftOffX,
         rig.defaultLeftHandPos.y + leftOffY,
         rig.defaultLeftHandPos.z,
       );
+    }
+
+    // Drive real 47-bone skinned FPS gloved arms via analytical 2-bone IK
+    if (this.fpsArms) {
+      const rSrc = rig.rightGripLocal ?? _vec3A.set(0.014, -0.044, 0.02);
+      const lSrc = rig.leftGripLocal ?? rig.defaultLeftHandPos;
+      _ikRightTarget.copy(rSrc);
+      _ikLeftTarget.set(
+        lSrc.x + leftOffX,
+        lSrc.y + leftOffY,
+        lSrc.z + (rig.pumpGroup && rig.isExternalGlb ? pumpOffset : 0),
+      );
+      this.fpsArms.update({
+        weaponId: rig.id,
+        rightTargetInParent: _ikRightTarget,
+        leftTargetInParent: _ikLeftTarget,
+        reloadProgress: rp,
+        isPortrait,
+      });
     }
 
     if (rig.magGroup) {
@@ -669,6 +736,7 @@ export class WeaponStage3D {
     this.resizeObserver.disconnect();
 
     (Object.keys(this.weapons) as WeaponId[]).forEach((id) => this.weapons[id].dispose());
+    this.fpsArms?.dispose();
     this.mats.dispose();
     this.flashMesh.geometry.dispose();
     this.flashMat.dispose();

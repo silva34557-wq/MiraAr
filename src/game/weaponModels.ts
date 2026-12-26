@@ -11,6 +11,7 @@ export interface WeaponRig {
   pumpGroup: THREE.Group | null;
   magGroup: THREE.Group | null;
   leftHandGroup: THREE.Group;
+  rightHandGroup?: THREE.Group;
   muzzleAnchor: THREE.Object3D;
   ejectionAnchor: THREE.Object3D;
   reloadShell: THREE.Mesh | null;
@@ -21,7 +22,11 @@ export interface WeaponRig {
   defaultBoltZ: number;
   defaultSlidePos?: THREE.Vector3;
   slideAxisLocal?: THREE.Vector3;
+  defaultPumpPos?: THREE.Vector3;
+  pumpAxisLocal?: THREE.Vector3;
   magAxisLocal?: THREE.Vector3;
+  rightGripLocal?: THREE.Vector3;
+  leftGripLocal?: THREE.Vector3;
   isExternalGlb?: boolean;
   dispose: () => void;
 }
@@ -160,7 +165,7 @@ function addAngledGrip(
 }
 
 /** Builds a realistic tactical armored gloved hand & ripstop sleeve forearm. */
-function createTacticalArmAndHand(
+export function createTacticalArmAndHand(
   side: 'left' | 'right',
   wristPos: THREE.Vector3,
   shoulderOffset: THREE.Vector3,
