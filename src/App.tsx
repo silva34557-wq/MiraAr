@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Play, Shield, X } from 'lucide-react';
+import { Play, Shield, Users, X } from 'lucide-react';
 import { TitleScreen } from './components/TitleScreen';
 import { LobbyModal } from './components/LobbyModal';
 import { GameHud } from './components/GameHud';
@@ -25,6 +25,8 @@ import {
   type DamageArcEffect,
   type FloatingCallout,
   type HitMarkerState,
+  type MuzzleFlareEffect,
+  type OpponentOpticState,
   type ParticleEffect,
 } from './game/arRenderer';
 import type {
@@ -138,6 +140,7 @@ export default function App() {
   const particlesRef = useRef<ParticleEffect[]>([]);
   const calloutsRef = useRef<FloatingCallout[]>([]);
   const damageArcsRef = useRef<DamageArcEffect[]>([]);
+  const flaresRef = useRef<MuzzleFlareEffect[]>([]);
   const recoilRef = useRef(0);
   const shakeRef = useRef(0);
   const muzzleFlashRef = useRef(0);
@@ -166,6 +169,7 @@ export default function App() {
   const optimisticPvpAmmoRef = useRef<number | null>(null);
   optimisticPvpAmmoRef.current = optimisticPvpAmmo;
   const handleFireRef = useRef<(aimX?: number, aimY?: number) => void>(() => {});
+  const pendingInviteTargetRef = useRef<string | null>(null);
 
   if (!visionRef.current) visionRef.current = new ArVisionTracker();
   if (!trainingRef.current) trainingRef.current = new TrainingSimulation();
@@ -326,31 +330,123 @@ export default function App() {
             scale: ev.eliminated ? 1.35 : ev.hitQuality === 'crit' ? 1.2 : 1.0,
           });
         }
-      } else if (ev.targetId === myId) {
-        if (ev.blocked) {
-          soundEngine.playBlocked();
-          showTransientFeed('Disparo bloqueado pelo escudo!');
-        } else if (ev.damage > 0) {
-          if (ev.eliminated) {
-            // Stop firing instantaneously on lethal packet before React re-renders room:state
-            fireHeldRef.current = false;
-            localDeadUntilRef.current = Date.now() + RESPAWN_DURATION_MS;
-            setOptimisticPvpAmmo(null);
-          }
-          soundEngine.playIncomingHit(ev.eliminated);
-          damageFlashRef.current = ev.eliminated ? 1 : 0.8;
-          shakeRef.current = Math.max(shakeRef.current, ev.eliminated ? 14 : 9);
-          damageArcsRef.current.push({
-            angleRad:
-              typeof ev.hitAngleRad === 'number'
-                ? ev.hitAngleRad
-                : -Math.PI * 0.5 + (Math.random() - 0.5) * 1.4,
-            life: 1.15,
-            maxLife: 1.15,
+      } else {
+        // Opponent fired: mirror weapon-specific muzzle flare, incoming/whizzing tracers & distance-panned gunshot audio!
+        const spec = WEAPONS[ev.weapon];
+        const visionState = visionRef.current?.getCurrent();
+        const r = roomRef.current;
+        const aliveOps = r?.players.filter((p) => p.id !== myId && p.alive) ?? [];
+        const matchedTarget =
+          visionState?.all.find((t) => t.id === ev.shooterId && t.locked) ??
+          (aliveOps.length === 1 && visionState?.primary?.locked ? visionState.primary : null);
+
+        let angRad = -Math.PI * 0.5;
+        if (typeof ev.hitAngleRad === 'number') {
+          angRad = ev.hitAngleRad;
+        } else if (typeof ev.shooterHeadingDeg === 'number' && headingDegRef.current !== null) {
+          const incomingBearing = (ev.shooterHeadingDeg + 180) % 360;
+          const relDeg = ((incomingBearing - headingDegRef.current + 540) % 360) - 180;
+          angRad = -Math.PI * 0.5 + (relDeg * Math.PI) / 180;
+        }
+
+        const isVisible = Boolean(matchedTarget && matchedTarget.locked);
+        const fx = isVisible
+          ? Math.max(0.06, Math.min(0.94, matchedTarget!.cx + matchedTarget!.w * 0.14))
+          : Math.max(0.03, Math.min(0.97, 0.5 + Math.cos(angRad) * 0.45));
+        const fy = isVisible
+          ? Math.max(0.08, Math.min(0.92, matchedTarget!.y + matchedTarget!.h * 0.34))
+          : Math.max(0.05, Math.min(0.95, 0.5 + Math.sin(angRad) * 0.45));
+
+        const distScale = Math.max(0.55, Math.min(1.45, 5.2 / Math.max(1.8, ev.distanceM || 6)));
+        const flareDur =
+          ev.weapon === 'rifle'
+            ? 0.2
+            : ev.weapon === 'scatter'
+              ? 0.17
+              : ev.weapon === 'carbine'
+                ? 0.13
+                : 0.11;
+
+        flaresRef.current.push({
+          x: fx,
+          y: fy,
+          weapon: ev.weapon,
+          color: spec.beamColor,
+          scale: distScale * (isVisible ? 1 : 0.85),
+          life: flareDur,
+          maxLife: flareDur,
+          seed: Math.random() * Math.PI * 2,
+          isEdge: !isVisible,
+          angleRad: angRad,
+        });
+
+        // Spawn incoming tracer(s) matching opponent's weapon caliber & pellet count
+        const tracerCount = spec.pellets;
+        const tracerLife = ev.weapon === 'rifle' ? 0.25 : ev.weapon === 'scatter' ? 0.15 : 0.13;
+        const tracerWidth =
+          ev.weapon === 'rifle'
+            ? 4.6
+            : ev.weapon === 'scatter'
+              ? 3.2
+              : ev.weapon === 'carbine'
+                ? 3.0
+                : 2.3;
+        const hitsMe = ev.targetId === myId && !ev.outOfRange;
+
+        for (let i = 0; i < tracerCount; i++) {
+          const spreadFactor = Math.max(0.025, spec.spread * (hitsMe ? 1.8 : 2.6));
+          const sx = (Math.random() - 0.5) * spreadFactor;
+          const sy = (Math.random() - 0.5) * spreadFactor;
+          const toX = hitsMe
+            ? ev.blocked
+              ? 0.5 + sx * 0.8
+              : 0.5 + sx
+            : Math.max(0.04, Math.min(0.96, (fx < 0.5 ? 0.78 : 0.22) + sx * 1.4));
+          const toY = hitsMe
+            ? ev.blocked
+              ? 0.58 + sy * 0.8
+              : 0.84 + sy * 0.6
+            : Math.max(0.06, Math.min(0.94, fy + 0.28 + sy * 1.4));
+
+          beamsRef.current.push({
+            fromX: fx,
+            fromY: fy,
+            toX,
+            toY,
+            color: spec.beamColor,
+            life: tracerLife,
+            maxLife: tracerLife,
+            width: tracerWidth,
           });
-          showTransientFeed(
-            ev.eliminated ? `${ev.shooterName} eliminou você!` : `Atingido por ${ev.shooterName} (-${ev.damage})`,
-          );
+        }
+
+        const stereoPan = isVisible ? (fx - 0.5) * 1.7 : Math.cos(angRad) * 0.85;
+        soundEngine.playRemoteShot(ev.weapon, ev.distanceM, stereoPan);
+
+        if (ev.targetId === myId) {
+          if (ev.blocked) {
+            soundEngine.playBlocked();
+            spawnBurst(0.5, 0.58, '#38BDF8', 11, 0.34);
+            showTransientFeed('Disparo bloqueado pelo escudo!');
+          } else if (ev.damage > 0) {
+            if (ev.eliminated) {
+              // Stop firing instantaneously on lethal packet before React re-renders room:state
+              fireHeldRef.current = false;
+              localDeadUntilRef.current = Date.now() + RESPAWN_DURATION_MS;
+              setOptimisticPvpAmmo(null);
+            }
+            soundEngine.playIncomingHit(ev.eliminated);
+            damageFlashRef.current = ev.eliminated ? 1 : 0.8;
+            shakeRef.current = Math.max(shakeRef.current, ev.eliminated ? 14 : 9);
+            damageArcsRef.current.push({
+              angleRad: angRad,
+              life: 1.15,
+              maxLife: 1.15,
+            });
+            showTransientFeed(
+              ev.eliminated ? `${ev.shooterName} eliminou você!` : `Atingido por ${ev.shooterName} (-${ev.damage})`,
+            );
+          }
         }
       }
       if (ev.eliminated && ev.shooterId !== myId && ev.targetId !== myId) {
@@ -395,6 +491,7 @@ export default function App() {
     fireHeldRef.current = false;
     localDeadUntilRef.current = 0;
     damageArcsRef.current = [];
+    flaresRef.current = [];
     setKillBanner(null);
     setAdsActive(false);
     setHighZoom(false);
@@ -418,16 +515,37 @@ export default function App() {
     }
   }, []);
 
+  const handleInviteReceived = useCallback(() => {
+    soundEngine.unlock();
+    soundEngine.playInviteChime();
+  }, []);
+
   const socket = useGameSocket({
     onShotEvent: handleShotEvent,
     onReloadResult: handleReloadResult,
     onMatchEnded: handleMatchEnded,
     onRoomSync: handleRoomSync,
+    onInviteReceived: handleInviteReceived,
   });
 
   roomRef.current = socket.room;
   playerIdRef.current = socket.playerId;
   timeOffsetRef.current = socket.timeOffsetMs;
+
+  // Broadcast live player profile so other users see name, vest color & weapon in real time
+  const { registerPresence, sendInvite } = socket;
+  useEffect(() => {
+    registerPresence(playerName || 'Jogador', vestColor, weapon);
+  }, [registerPresence, socket.connected, playerName, vestColor, weapon]);
+
+  // If user clicked Convidar before a room existed, send the invite automatically as soon as the room is created
+  useEffect(() => {
+    if (socket.room && pendingInviteTargetRef.current) {
+      const targetId = pendingInviteTargetRef.current;
+      pendingInviteTargetRef.current = null;
+      sendInvite(targetId);
+    }
+  }, [sendInvite, socket.room]);
 
   // Keep local weapon synced with server state in PvP and play reload complete chime
   useEffect(() => {
@@ -453,6 +571,7 @@ export default function App() {
     if ((r.status === 'countdown' || r.status === 'playing') && (screen === 'lobby' || screen === 'title')) {
       localDeadUntilRef.current = 0;
       damageArcsRef.current = [];
+      flaresRef.current = [];
       setKillBanner(null);
       setLastActiveMode('pvp');
       setScreen('pvp_playing');
@@ -465,6 +584,7 @@ export default function App() {
       fireHeldRef.current = false;
       localDeadUntilRef.current = 0;
       damageArcsRef.current = [];
+      flaresRef.current = [];
       setKillBanner(null);
       setAdsActive(false);
       setHighZoom(false);
@@ -475,6 +595,12 @@ export default function App() {
       camera.stopCamera();
     }
   }, [socket.room, socket.playerId, socket.timeOffsetMs, screen, camera]);
+
+  // Sync ADS state to PvP opponents so sniper scope glint renders accurately
+  useEffect(() => {
+    if (screen !== 'pvp_playing') return;
+    socket.send({ type: 'player:ads', active: adsActive });
+  }, [adsActive, screen, socket]);
 
   // Countdown tick sound and HUD refresh
   useEffect(() => {
@@ -720,6 +846,7 @@ export default function App() {
     setHighZoom(false);
     localDeadUntilRef.current = 0;
     damageArcsRef.current = [];
+    flaresRef.current = [];
     setKillBanner(null);
     fireHeldRef.current = false;
     reticleRef.current = { x: 0.5, y: 0.5 };
@@ -994,6 +1121,7 @@ export default function App() {
           distanceM,
           screenX: targetX,
           screenY: targetY,
+          ads: adsActiveRef.current,
           headingDeg: headingDegRef.current ?? undefined,
         });
       }
@@ -1067,6 +1195,10 @@ export default function App() {
         damageArcsRef.current[i].life -= dt;
         if (damageArcsRef.current[i].life <= 0) damageArcsRef.current.splice(i, 1);
       }
+      for (let i = flaresRef.current.length - 1; i >= 0; i--) {
+        flaresRef.current[i].life -= dt;
+        if (flaresRef.current[i].life <= 0) flaresRef.current.splice(i, 1);
+      }
 
       const shakeX = shakeRef.current > 0.2 ? (Math.random() - 0.5) * shakeRef.current * 2 : 0;
       const shakeY = shakeRef.current > 0.2 ? (Math.random() - 0.5) * shakeRef.current * 2 : 0;
@@ -1082,8 +1214,29 @@ export default function App() {
               soundEngine.playReloadComplete();
             },
             onEnemyAttack: (dmg, blocked, sx, sy) => {
+              flaresRef.current.push({
+                x: sx,
+                y: sy,
+                weapon: 'carbine',
+                color: '#FF5A1F',
+                scale: 1.05,
+                life: 0.16,
+                maxLife: 0.16,
+                seed: Math.random() * Math.PI * 2,
+              });
+              beamsRef.current.push({
+                fromX: sx,
+                fromY: sy,
+                toX: 0.5,
+                toY: blocked ? 0.58 : 0.84,
+                color: '#FF5A1F',
+                life: 0.15,
+                maxLife: 0.15,
+                width: 3.4,
+              });
               if (blocked) {
                 soundEngine.playBlocked();
+                spawnBurst(0.5, 0.58, '#10D68E', 10, 0.3);
                 calloutsRef.current.push({
                   x: sx,
                   y: sy,
@@ -1177,6 +1330,7 @@ export default function App() {
           alive: !sim.gameOver,
           regenerating: sim.regenerating,
           damageArcs: damageArcsRef.current,
+          flares: flaresRef.current,
         });
 
         if (
@@ -1292,6 +1446,14 @@ export default function App() {
           alive: (me?.alive ?? true) && nowMs >= localDeadUntilRef.current,
           regenerating: Boolean(me?.regenerating),
           damageArcs: damageArcsRef.current,
+          flares: flaresRef.current,
+          opponentOptics: opponents.map(
+            (op): OpponentOpticState => ({
+              playerId: op.id,
+              weapon: op.weapon,
+              adsActive: Boolean(op.adsActive),
+            }),
+          ),
         });
 
         const pvpHp = me?.hp ?? 100;
@@ -1376,6 +1538,7 @@ export default function App() {
     fireHeldRef.current = false;
     localDeadUntilRef.current = 0;
     damageArcsRef.current = [];
+    flaresRef.current = [];
     setKillBanner(null);
     setAdsActive(false);
     setHighZoom(false);
@@ -1488,6 +1651,7 @@ export default function App() {
             setScreen('range');
           }}
           hasInviteCode={inviteCode}
+          onlineCount={socket.onlinePlayers.filter((p) => p.id !== socket.onlineId).length}
         />
       )}
 
@@ -1504,6 +1668,10 @@ export default function App() {
           connected={socket.connected}
           room={socket.room}
           playerId={socket.playerId}
+          onlineId={socket.onlineId}
+          onlinePlayers={socket.onlinePlayers}
+          sentInvites={socket.sentInvites}
+          inviteNotice={socket.inviteNotice}
           error={socket.error}
           playerName={playerName}
           vestColor={vestColor}
@@ -1534,15 +1702,37 @@ export default function App() {
               weapon,
             });
           }}
-          onLeaveRoom={socket.leaveRoom}
+          onLeaveRoom={() => {
+            pendingInviteTargetRef.current = null;
+            socket.leaveRoom();
+          }}
+          onInvitePlayer={(targetId) => {
+            soundEngine.unlock();
+            requestSensorPermissions();
+            if (socket.room) {
+              socket.sendInvite(targetId);
+            } else {
+              pendingInviteTargetRef.current = targetId;
+              socket.send({
+                type: 'room:create',
+                name: playerName || 'Jogador',
+                vestColor,
+                weapon,
+              });
+            }
+          }}
           onUpdateSettings={(settings) => socket.send({ type: 'match:configure', settings })}
           onStartMatch={() => {
             soundEngine.unlock();
             requestSensorPermissions();
             socket.send({ type: 'match:start' });
           }}
-          onBack={handleReturnToTitle}
+          onBack={() => {
+            pendingInviteTargetRef.current = null;
+            handleReturnToTitle();
+          }}
           onClearError={socket.clearError}
+          onClearInviteNotice={socket.clearInviteNotice}
           onOpenVestBeacon={() => setVestBeaconOpen(true)}
         />
       )}
@@ -1833,6 +2023,86 @@ export default function App() {
           <p className="mt-8 rounded-lg bg-black/60 px-4 py-2 text-center text-sm font-semibold text-white">
             Alvo {VEST_COLORS[vestColor].label} — mostre esta tela para o rival calibrar ou mirar
           </p>
+        </div>
+      )}
+
+      {socket.incomingInvite && screen !== 'pvp_playing' && (
+        <div
+          className="fixed inset-x-0 bottom-5 z-50 mx-auto w-[calc(100%-2rem)] max-w-md px-1 sm:bottom-8"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="animate-panel-in rounded-2xl border border-[#FF5A1F]/45 bg-[#13181D] p-5 text-[#F3F5F7] shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/25"
+                  style={{ backgroundColor: VEST_COLORS[socket.incomingInvite.fromVestColor].hex }}
+                >
+                  <Users className="h-5 w-5 text-[#0B0E11]" />
+                </span>
+                <div>
+                  <h3 className="font-display text-2xl font-bold leading-tight text-white">
+                    Convite para duelo
+                  </h3>
+                  <p className="mt-0.5 text-sm text-[#CBD4DD]">
+                    <span className="font-semibold text-white">{socket.incomingInvite.fromName}</span>{' '}
+                    chamou você para a sala{' '}
+                    <span className="font-mono font-semibold text-[#FF9B70]">
+                      {socket.incomingInvite.roomCode}
+                    </span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Recusar convite"
+                onClick={() => socket.respondInvite(socket.incomingInvite!.id, false)}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#9AA5B1] hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="mt-2 text-xs text-[#9AA5B1]">
+              Modo:{' '}
+              {socket.incomingInvite.mode === 'free_duel' ? 'Duelo Rápido' : 'Mira AR por Cor'}
+            </p>
+
+            <div className="mt-4 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => socket.respondInvite(socket.incomingInvite!.id, false)}
+                className="flex min-h-[46px] items-center justify-center rounded-lg border border-white/15 bg-[#0B0E11] px-4 py-2 text-sm font-semibold text-[#CBD4DD] transition-colors hover:border-white/30 hover:text-white"
+              >
+                Recusar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const inv = socket.incomingInvite!;
+                  soundEngine.unlock();
+                  requestSensorPermissions();
+                  pendingInviteTargetRef.current = null;
+                  fireHeldRef.current = false;
+                  camera.stopCamera();
+                  setPaused(false);
+                  setEndedRoom(null);
+                  setScreen('lobby');
+                  socket.respondInvite(inv.id, true);
+                  socket.send({
+                    type: 'room:join',
+                    code: inv.roomCode,
+                    name: playerName || 'Jogador',
+                    vestColor,
+                    weapon,
+                  });
+                }}
+                className="flex min-h-[46px] items-center justify-center rounded-lg bg-[#FF5A1F] px-4 py-2 text-sm font-semibold text-white transition-transform hover:bg-[#FF6B36] active:scale-[0.98]"
+              >
+                Aceitar e entrar
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

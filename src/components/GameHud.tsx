@@ -10,11 +10,11 @@ import {
 } from 'lucide-react';
 import type { MatchMode, WeaponId } from '../shared/protocol';
 import {
-  WEAPON_LIST,
   WEAPONS,
   ACTIVE_RELOAD_WINDOW_START,
   ACTIVE_RELOAD_WINDOW_END,
 } from '../shared/protocol';
+import { WeaponSwitcher } from './WeaponSwitcher';
 
 interface GameHudProps {
   mode: 'pvp' | 'training';
@@ -339,31 +339,12 @@ export function GameHud({
                 <span className="text-xs font-semibold text-[#FBBF24]">Trocando</span>
               )}
             </div>
-            <div className="flex max-w-[54vw] items-center gap-1.5 overflow-x-auto pb-0.5 sm:max-w-none">
-              {WEAPON_LIST.map((spec, idx) => {
-                const selected = spec.id === weapon;
-                const wAmmo = ammoByWeapon[spec.id] ?? spec.magazineSize;
-                return (
-                  <button
-                    key={spec.id}
-                    type="button"
-                    onClick={() => onSelectWeapon(spec.id)}
-                    className={`min-h-[40px] shrink-0 whitespace-nowrap rounded-lg border px-2.5 text-xs font-semibold transition-colors ${
-                      selected
-                        ? 'border-[#FF5A1F] bg-[#FF5A1F]/25 text-white'
-                        : 'border-white/20 bg-[#0B0E11]/70 text-[#CBD4DD] hover:border-white/40'
-                    }`}
-                  >
-                    <span>
-                      {idx + 1} · {spec.shortName}
-                    </span>
-                    <span className={`ml-1.5 font-mono text-[10px] tabular-nums ${wAmmo === 0 ? 'text-[#EF4444]' : 'text-[#9AA5B1]'}`}>
-                      {wAmmo}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            <WeaponSwitcher
+              weapon={weapon}
+              ammoByWeapon={ammoByWeapon}
+              onSelectWeapon={onSelectWeapon}
+              compact
+            />
           </div>
 
           {/* Right: ADS Scope, Reload (with Active Reload state), Shield, and continuous Fire trigger */}

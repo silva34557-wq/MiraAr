@@ -14,6 +14,9 @@ import type {
   WeaponId,
   HitQuality,
   MatchStatus,
+  OnlinePlayerInfo,
+  OnlinePlayerStatus,
+  RoomInviteInfo,
 } from './src/shared/protocol.ts';
 import {
   WEAPONS,
@@ -52,6 +55,19 @@ interface InternalPlayer extends PlayerSnapshot {
   hpFloat: number;
   movingUntil: number;
   headingDeg: number | null;
+  adsActive: boolean;
+}
+
+interface OnlineClientEntry {
+  id: string;
+  socket: WebSocket;
+  name: string;
+  vestColor: VestColorId;
+  weapon: WeaponId;
+}
+
+interface PendingInviteEntry extends RoomInviteInfo {
+  targetOnlineId: string;
 }
 
 interface InternalRoom {
@@ -70,6 +86,9 @@ interface InternalRoom {
 
 const rooms = new Map<string, InternalRoom>();
 const socketMeta = new WeakMap<WebSocket, { roomCode: string; playerId: string }>();
+const onlineClients = new Map<string, OnlineClientEntry>();
+const socketOnlineId = new WeakMap<WebSocket, string>();
+const pendingInvites = new Map<string, PendingInviteEntry>();
 
 function sanitizeName(raw: unknown): string {
   if (typeof raw !== 'string') return 'Jogador';
@@ -108,6 +127,52 @@ function generateRoomCode(): string {
 
 function generatePlayerId(): string {
   return `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function generateOnlineId(): string {
+  return `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function generateInviteId(): string {
+  return `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function serializeOnlinePlayers(): OnlinePlayerInfo[] {
+  const list: OnlinePlayerInfo[] = [];
+  for (const entry of onlineClients.values()) {
+    if (entry.socket.readyState !== WebSocket.OPEN) continue;
+    const meta = socketMeta.get(entry.socket);
+    const room = meta ? rooms.get(meta.roomCode) : undefined;
+    const roomPlayer = meta && room ? room.players.get(meta.playerId) : undefined;
+    let status: OnlinePlayerStatus = 'available';
+    let roomCode: string | null = null;
+    if (room && roomPlayer) {
+      roomCode = room.code;
+      status = room.status === 'countdown' || room.status === 'playing' ? 'in_match' : 'in_room';
+    }
+    list.push({
+      id: entry.id,
+      name: roomPlayer?.name ?? entry.name,
+      vestColor: roomPlayer?.vestColor ?? entry.vestColor,
+      weapon: roomPlayer?.weapon ?? entry.weapon,
+      status,
+      roomCode,
+    });
+  }
+  return list;
+}
+
+function broadcastOnlineList(): void {
+  const payload = JSON.stringify({ type: 'presence:list', players: serializeOnlinePlayers() } satisfies ServerMessage);
+  for (const entry of onlineClients.values()) {
+    if (entry.socket.readyState === WebSocket.OPEN) {
+      try {
+        entry.socket.send(payload);
+      } catch {
+        // Ignore closed socket errors
+      }
+    }
+  }
 }
 
 function pickDistinctVest(room: InternalRoom, preferred: VestColorId): VestColorId {
@@ -154,6 +219,7 @@ function serializeRoom(room: InternalRoom): RoomSnapshot {
       lastDamagedAt: p.lastDamagedAt,
       regenerating: p.regenerating,
       alive: p.alive,
+      adsActive: p.adsActive,
       kills: p.kills,
       deaths: p.deaths,
       hits: p.hits,
@@ -253,6 +319,7 @@ function resetPlayerForMatch(p: InternalPlayer): void {
   p.movingUntil = 0;
   p.regenerating = false;
   p.alive = true;
+  p.adsActive = false;
   p.kills = 0;
   p.deaths = 0;
   p.hits = 0;
@@ -282,6 +349,7 @@ function endMatch(room: InternalRoom, winnerId: string | null, reason: string): 
   room.lastEvent = reason;
   room.updatedAt = Date.now();
   broadcast(room, { type: 'match:ended', room: serializeRoom(room), winnerId });
+  broadcastOnlineList();
 }
 
 function createPlayer(id: string, name: string, vestColor: VestColorId, weapon: WeaponId, socket: WebSocket): InternalPlayer {
@@ -326,6 +394,7 @@ function createPlayer(id: string, name: string, vestColor: VestColorId, weapon: 
     hpFloat: MAX_HP,
     movingUntil: 0,
     headingDeg: null,
+    adsActive: false,
   };
 }
 
@@ -354,6 +423,7 @@ function detachSocketFromRoom(ws: WebSocket): void {
   if (player.socket === ws) {
     player.socket = null;
     player.connected = false;
+    player.adsActive = false;
     player.lastSeenAt = Date.now();
     // Auto-transfer host to an active connected player so room never gets stuck
     if (room.hostId === player.id) {
@@ -364,6 +434,23 @@ function detachSocketFromRoom(ws: WebSocket): void {
       }
     }
     broadcastRoomState(room);
+    broadcastOnlineList();
+  }
+}
+
+function unregisterOnlineSocket(ws: WebSocket): void {
+  const onlineId = socketOnlineId.get(ws);
+  if (!onlineId) return;
+  socketOnlineId.delete(ws);
+  const existing = onlineClients.get(onlineId);
+  if (existing && existing.socket === ws) {
+    onlineClients.delete(onlineId);
+    for (const [invId, inv] of pendingInvites.entries()) {
+      if (inv.fromId === onlineId || inv.targetOnlineId === onlineId) {
+        pendingInvites.delete(invId);
+      }
+    }
+    broadcastOnlineList();
   }
 }
 
@@ -383,6 +470,60 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     return;
   }
 
+  if (msg.type === 'presence:register') {
+    const onlineId = socketOnlineId.get(ws);
+    if (!onlineId) return;
+    const entry = onlineClients.get(onlineId);
+    if (!entry) return;
+    const nextName = sanitizeName(msg.name);
+    const nextVest = sanitizeVest(msg.vestColor);
+    const nextWeapon = sanitizeWeapon(msg.weapon);
+    if (entry.name !== nextName || entry.vestColor !== nextVest || entry.weapon !== nextWeapon) {
+      entry.name = nextName;
+      entry.vestColor = nextVest;
+      entry.weapon = nextWeapon;
+      broadcastOnlineList();
+    }
+    return;
+  }
+
+  if (msg.type === 'invite:respond') {
+    const responderId = socketOnlineId.get(ws);
+    const responder = responderId ? onlineClients.get(responderId) : undefined;
+    const invite = typeof msg.inviteId === 'string' ? pendingInvites.get(msg.inviteId) : undefined;
+    if (!invite) {
+      if (msg.accepted) {
+        sendJson(ws, { type: 'room:error', message: 'Este convite já expirou ou foi cancelado.' });
+      }
+      return;
+    }
+    pendingInvites.delete(invite.id);
+    if (Date.now() > invite.expiresAt) {
+      if (msg.accepted) {
+        sendJson(ws, { type: 'room:error', message: 'Este convite expirou.' });
+      }
+      return;
+    }
+    if (!msg.accepted) {
+      const inviter = onlineClients.get(invite.fromId);
+      if (inviter) {
+        sendJson(inviter.socket, {
+          type: 'invite:declined',
+          inviteId: invite.id,
+          targetId: responderId ?? invite.targetOnlineId,
+          targetName: responder?.name ?? 'Jogador',
+          roomCode: invite.roomCode,
+        });
+      }
+      return;
+    }
+    const targetRoom = rooms.get(invite.roomCode);
+    if (!targetRoom) {
+      sendJson(ws, { type: 'room:error', message: 'A sala deste convite já foi encerrada.' });
+    }
+    return;
+  }
+
   if (msg.type === 'room:create') {
     detachSocketFromRoom(ws);
     const code = generateRoomCode();
@@ -390,6 +531,13 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     const name = sanitizeName(msg.name);
     const vestColor = sanitizeVest(msg.vestColor);
     const weapon = sanitizeWeapon(msg.weapon);
+    const onlineId = socketOnlineId.get(ws);
+    if (onlineId && onlineClients.has(onlineId)) {
+      const oc = onlineClients.get(onlineId)!;
+      oc.name = name;
+      oc.vestColor = vestColor;
+      oc.weapon = weapon;
+    }
     const room: InternalRoom = {
       code,
       hostId: playerId,
@@ -409,6 +557,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     rooms.set(code, room);
     socketMeta.set(ws, { roomCode: code, playerId });
     sendJson(ws, { type: 'room:joined', code, playerId, room: serializeRoom(room) });
+    broadcastOnlineList();
     return;
   }
 
@@ -421,6 +570,14 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       return;
     }
 
+    const onlineId = socketOnlineId.get(ws);
+    if (onlineId && onlineClients.has(onlineId)) {
+      const oc = onlineClients.get(onlineId)!;
+      if (msg.name) oc.name = sanitizeName(msg.name);
+      if (msg.vestColor) oc.vestColor = sanitizeVest(msg.vestColor);
+      if (msg.weapon) oc.weapon = sanitizeWeapon(msg.weapon);
+    }
+
     if (typeof msg.playerId === 'string' && room.players.has(msg.playerId)) {
       const existing = room.players.get(msg.playerId)!;
       existing.socket = ws;
@@ -431,6 +588,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       socketMeta.set(ws, { roomCode: code, playerId: existing.id });
       sendJson(ws, { type: 'room:joined', code, playerId: existing.id, room: serializeRoom(room) });
       broadcastRoomState(room);
+      broadcastOnlineList();
       return;
     }
 
@@ -449,6 +607,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     socketMeta.set(ws, { roomCode: code, playerId });
     sendJson(ws, { type: 'room:joined', code, playerId, room: serializeRoom(room) });
     broadcastRoomState(room);
+    broadcastOnlineList();
     return;
   }
 
@@ -464,6 +623,69 @@ function handleMessage(ws: WebSocket, rawText: string): void {
   finishReloadIfDue(player, now);
 
   switch (msg.type) {
+    case 'invite:send': {
+      const senderOnlineId = socketOnlineId.get(ws);
+      if (!senderOnlineId) return;
+      const target = typeof msg.targetId === 'string' ? onlineClients.get(msg.targetId) : undefined;
+      if (!target || target.socket.readyState !== WebSocket.OPEN) {
+        sendJson(ws, { type: 'room:error', message: 'Esse jogador acabou de ficar offline.' });
+        return;
+      }
+      if (target.id === senderOnlineId) return;
+      const targetMeta = socketMeta.get(target.socket);
+      if (targetMeta?.roomCode === room.code) {
+        sendJson(ws, { type: 'room:error', message: `${target.name} já está nesta sala.` });
+        return;
+      }
+      if (room.players.size >= 8) {
+        sendJson(ws, { type: 'room:error', message: 'A sala já está lotada.' });
+        return;
+      }
+      const targetRoom = targetMeta ? rooms.get(targetMeta.roomCode) : undefined;
+      if (targetRoom && (targetRoom.status === 'countdown' || targetRoom.status === 'playing')) {
+        sendJson(ws, { type: 'room:error', message: `${target.name} está no meio de um duelo.` });
+        return;
+      }
+
+      // Deduplicate any existing invite from the same room to the same recipient
+      for (const [id, existingInv] of pendingInvites.entries()) {
+        if (existingInv.roomCode === room.code && existingInv.targetOnlineId === target.id) {
+          pendingInvites.delete(id);
+        }
+      }
+
+      const invite: PendingInviteEntry = {
+        id: generateInviteId(),
+        roomCode: room.code,
+        fromId: senderOnlineId,
+        fromName: player.name,
+        fromVestColor: player.vestColor,
+        mode: room.settings.mode,
+        expiresAt: now + 45000,
+        targetOnlineId: target.id,
+      };
+      pendingInvites.set(invite.id, invite);
+      sendJson(target.socket, {
+        type: 'invite:received',
+        invite: {
+          id: invite.id,
+          roomCode: invite.roomCode,
+          fromId: invite.fromId,
+          fromName: invite.fromName,
+          fromVestColor: invite.fromVestColor,
+          mode: invite.mode,
+          expiresAt: invite.expiresAt,
+        },
+      });
+      sendJson(ws, {
+        type: 'invite:sent',
+        inviteId: invite.id,
+        targetId: target.id,
+        targetName: target.name,
+      });
+      break;
+    }
+
     case 'room:leave': {
       socketMeta.delete(ws);
       room.players.delete(player.id);
@@ -475,6 +697,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         }
         broadcastRoomState(room);
       }
+      broadcastOnlineList();
       break;
     }
 
@@ -487,6 +710,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
           // Cancel any in-progress reload without gifting free ammo to either weapon
           clearReload(player);
           player.weapon = nextWeapon;
+          player.adsActive = false;
           syncCurrentWeaponAmmo(player);
           if (room.status === 'playing' && player.alive) {
             // Fast tactical draw time rather than bogus reload penalty
@@ -497,7 +721,24 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         }
       }
       if (typeof msg.ready === 'boolean') player.ready = msg.ready;
+      const oid = socketOnlineId.get(ws);
+      if (oid && onlineClients.has(oid)) {
+        const oc = onlineClients.get(oid)!;
+        oc.name = player.name;
+        oc.vestColor = player.vestColor;
+        oc.weapon = player.weapon;
+      }
       broadcastRoomState(room);
+      broadcastOnlineList();
+      break;
+    }
+
+    case 'player:ads': {
+      const nextAds = Boolean(msg.active) && WEAPONS[player.weapon].opticType !== 'none';
+      if (player.adsActive !== nextAds) {
+        player.adsActive = nextAds;
+        broadcastRoomState(room);
+      }
       break;
     }
 
@@ -523,6 +764,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       room.countdownEndsAt = now + COUNTDOWN_MS;
       room.matchEndsAt = room.countdownEndsAt + room.settings.durationSec * 1000;
       broadcastRoomState(room);
+      broadcastOnlineList();
       break;
     }
 
@@ -536,6 +778,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         p.ready = true;
       }
       broadcastRoomState(room);
+      broadcastOnlineList();
       break;
     }
 
@@ -692,6 +935,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
             target.hp = 0;
             target.hpFloat = 0;
             target.alive = false;
+            target.adsActive = false;
             target.deaths += 1;
             target.combo = 0;
             target.respawnAt = now + RESPAWN_DURATION_MS;
@@ -727,6 +971,8 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         eliminated,
         outOfRange,
         hitAngleRad,
+        shooterHeadingDeg: player.headingDeg ?? undefined,
+        ads: Boolean(msg.ads) || player.adsActive,
         distanceM,
         screenX: clamp(msg.screenX, 0, 1, 0.5),
         screenY: clamp(msg.screenY, 0, 1, 0.5),
@@ -874,6 +1120,19 @@ async function startServer() {
     // Disable TCP Nagle buffering so real-time shot/death packets leave immediately
     const rawSock = (ws as unknown as { _socket?: { setNoDelay?: (on: boolean) => void } })._socket;
     rawSock?.setNoDelay?.(true);
+
+    const onlineId = generateOnlineId();
+    socketOnlineId.set(ws, onlineId);
+    onlineClients.set(onlineId, {
+      id: onlineId,
+      socket: ws,
+      name: 'Jogador',
+      vestColor: 'orange',
+      weapon: 'pulse',
+    });
+    sendJson(ws, { type: 'presence:welcome', onlineId, players: serializeOnlinePlayers() });
+    broadcastOnlineList();
+
     let msgWindowStart = Date.now();
     let msgCount = 0;
     ws.on('message', (data) => {
@@ -888,9 +1147,11 @@ async function startServer() {
     });
     ws.on('close', () => {
       detachSocketFromRoom(ws);
+      unregisterOnlineSocket(ws);
     });
     ws.on('error', () => {
       detachSocketFromRoom(ws);
+      unregisterOnlineSocket(ws);
     });
   });
 

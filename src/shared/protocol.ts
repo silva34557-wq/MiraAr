@@ -237,6 +237,27 @@ export const HEALTH_REGEN_MOVING_DELAY_MS = 2800;
 export const HEALTH_REGEN_RATE_PER_SEC = 10;
 export const HEALTH_REGEN_MOVING_RATE_PER_SEC = 18;
 
+export type OnlinePlayerStatus = 'available' | 'in_room' | 'in_match';
+
+export interface OnlinePlayerInfo {
+  id: string;
+  name: string;
+  vestColor: VestColorId;
+  weapon: WeaponId;
+  status: OnlinePlayerStatus;
+  roomCode: string | null;
+}
+
+export interface RoomInviteInfo {
+  id: string;
+  roomCode: string;
+  fromId: string;
+  fromName: string;
+  fromVestColor: VestColorId;
+  mode: MatchMode;
+  expiresAt: number;
+}
+
 export interface PlayerSnapshot {
   id: string;
   name: string;
@@ -262,6 +283,7 @@ export interface PlayerSnapshot {
   lastDamagedAt: number;
   regenerating: boolean;
   alive: boolean;
+  adsActive?: boolean;
   kills: number;
   deaths: number;
   hits: number;
@@ -304,6 +326,8 @@ export interface ShotResultEvent {
   eliminated: boolean;
   outOfRange?: boolean;
   hitAngleRad?: number;
+  shooterHeadingDeg?: number;
+  ads?: boolean;
   distanceM: number;
   screenX: number;
   screenY: number;
@@ -311,10 +335,14 @@ export interface ShotResultEvent {
 }
 
 export type ClientMessage =
+  | { type: 'presence:register'; name: string; vestColor: VestColorId; weapon: WeaponId }
+  | { type: 'invite:send'; targetId: string }
+  | { type: 'invite:respond'; inviteId: string; accepted: boolean }
   | { type: 'room:create'; name: string; vestColor: VestColorId; weapon: WeaponId; settings?: Partial<RoomSettings> }
   | { type: 'room:join'; code: string; name: string; vestColor: VestColorId; weapon: WeaponId; playerId?: string }
   | { type: 'room:leave' }
   | { type: 'player:update'; name?: string; vestColor?: VestColorId; weapon?: WeaponId; ready?: boolean }
+  | { type: 'player:ads'; active: boolean }
   | { type: 'match:configure'; settings: Partial<RoomSettings> }
   | { type: 'match:start' }
   | { type: 'match:rematch' }
@@ -325,6 +353,7 @@ export type ClientMessage =
       targetId?: string;
       distanceM?: number;
       headingDeg?: number;
+      ads?: boolean;
       screenX: number;
       screenY: number;
     }
@@ -336,6 +365,11 @@ export type ClientMessage =
   | { type: 'ping'; clientTime: number };
 
 export type ServerMessage =
+  | { type: 'presence:welcome'; onlineId: string; players: OnlinePlayerInfo[] }
+  | { type: 'presence:list'; players: OnlinePlayerInfo[] }
+  | { type: 'invite:received'; invite: RoomInviteInfo }
+  | { type: 'invite:sent'; inviteId: string; targetId: string; targetName: string }
+  | { type: 'invite:declined'; inviteId: string; targetId: string; targetName: string; roomCode: string }
   | { type: 'room:joined'; code: string; playerId: string; room: RoomSnapshot }
   | { type: 'room:state'; room: RoomSnapshot }
   | { type: 'room:error'; message: string }

@@ -567,21 +567,21 @@ export async function loadExternalWeaponRig(
     leftCurl = 0.94;
     handScale = 0.86;
   } else if (weaponId === 'rifle') {
-    // True X50 Prism grip: y[-0.093..-0.023], z[0.039..0.079]; foreend underside: y=-0.007, z[-0.339..-0.129]
+    // True X50 Prism grip: y[-0.093..-0.023], z[0.039..0.079]; foreend bounds: x[-0.026..0.028], y>=-0.007, z[-0.339..-0.129]
     rightWrist = new THREE.Vector3(0.01, -0.062, 0.056);
     rightShoulder = new THREE.Vector3(0.3, -0.25, 0.38);
     rightRot = new THREE.Euler(0.22, 0.14, 0.18);
-    leftWrist = new THREE.Vector3(-0.014, -0.028, -0.238);
+    leftWrist = new THREE.Vector3(-0.032, -0.035, -0.238);
     leftShoulder = new THREE.Vector3(-0.4, -0.27, 0.54);
     leftRot = new THREE.Euler(0.1, -0.35, -0.82);
     leftCurl = 0.88;
     handScale = 0.86;
   } else {
-    // True Pump Shotgun stock neck: y[-0.029..0.040] @ z=0.06; Pump underside: y=-0.006, z[-0.385..-0.250]
+    // True Pump Shotgun stock neck: y[-0.029..0.040] @ z=0.06; Pump bounds: x[-0.020..0.020], y>=-0.006, z[-0.385..-0.250]
     rightWrist = new THREE.Vector3(0.014, -0.036, 0.058);
     rightShoulder = new THREE.Vector3(0.28, -0.24, 0.36);
     rightRot = new THREE.Euler(0.22, 0.14, 0.18);
-    leftWrist = new THREE.Vector3(-0.012, -0.03, -0.318);
+    leftWrist = new THREE.Vector3(-0.026, -0.032, -0.318);
     leftShoulder = new THREE.Vector3(-0.38, -0.26, 0.54);
     leftRot = new THREE.Euler(0.08, -0.36, -0.82);
     leftCurl = 0.92;

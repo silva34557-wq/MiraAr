@@ -54,6 +54,25 @@ export interface DamageArcEffect {
   maxLife: number;
 }
 
+export interface MuzzleFlareEffect {
+  x: number;
+  y: number;
+  weapon: WeaponId;
+  color: string;
+  scale: number;
+  life: number;
+  maxLife: number;
+  seed: number;
+  isEdge?: boolean;
+  angleRad?: number;
+}
+
+export interface OpponentOpticState {
+  playerId: string;
+  weapon: WeaponId;
+  adsActive: boolean;
+}
+
 export interface RenderFrameState {
   width: number;
   height: number;
@@ -94,6 +113,8 @@ export interface RenderFrameState {
   alive?: boolean;
   regenerating?: boolean;
   damageArcs?: DamageArcEffect[];
+  flares?: MuzzleFlareEffect[];
+  opponentOptics?: OpponentOpticState[];
 }
 
 export function drawSimulatedArenaBackground(
@@ -581,6 +602,120 @@ function drawBeamsAndParticles(ctx: CanvasRenderingContext2D, state: RenderFrame
   }
 }
 
+function drawMuzzleFlares(ctx: CanvasRenderingContext2D, state: RenderFrameState): void {
+  const flares = state.flares;
+  if (!flares || flares.length === 0) return;
+  const { width: w, height: h } = state;
+
+  for (const f of flares) {
+    const t = Math.max(0, Math.min(1, f.life / f.maxLife));
+    const intensity = Math.pow(t, 0.55);
+    const px = f.x * w;
+    const py = f.y * h;
+
+    const baseR =
+      f.weapon === 'rifle'
+        ? 64
+        : f.weapon === 'scatter'
+          ? 54
+          : f.weapon === 'carbine'
+            ? 40
+            : f.weapon === 'smg'
+              ? 28
+              : 32;
+    const radius = baseR * f.scale * (0.65 + intensity * 0.65);
+
+    ctx.save();
+    ctx.translate(px, py);
+    if (f.isEdge && typeof f.angleRad === 'number') {
+      ctx.rotate(f.angleRad);
+    }
+
+    // Soft glowing outer halo matched to weapon caliber color
+    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, radius);
+    grad.addColorStop(0, `rgba(255, 255, 255, ${0.95 * intensity})`);
+    grad.addColorStop(0.28, f.color);
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.globalAlpha = intensity * 0.92;
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Weapon-characteristic starburst spikes
+    const spikes = f.weapon === 'scatter' ? 9 : f.weapon === 'rifle' ? 6 : 5;
+    ctx.globalAlpha = intensity;
+    ctx.fillStyle = '#FFFFFF';
+    for (let i = 0; i < spikes; i++) {
+      const ang = f.seed + (i * Math.PI * 2) / spikes;
+      const len = radius * (i % 2 === 0 ? 1.18 : 0.78);
+      const wid = Math.max(2, radius * 0.14);
+      ctx.save();
+      ctx.rotate(ang);
+      ctx.beginPath();
+      ctx.moveTo(0, -wid * 0.5);
+      ctx.lineTo(len, 0);
+      ctx.lineTo(0, wid * 0.5);
+      ctx.lineTo(-wid * 0.4, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Subtle dissipating smoke halo near end of flash
+    if (t < 0.72) {
+      ctx.globalAlpha = (1 - t / 0.72) * 0.24;
+      ctx.fillStyle = '#D5DCE4';
+      ctx.beginPath();
+      ctx.arc(0, -radius * 0.15, radius * 0.55, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+}
+
+function drawOpponentScopeGlints(ctx: CanvasRenderingContext2D, state: RenderFrameState): void {
+  if (!state.isPvp || !state.opponentOptics || state.opponentOptics.length === 0) return;
+  const { width: w, height: h, nowMs } = state;
+
+  for (const op of state.opponentOptics) {
+    if (!op.adsActive) continue;
+    const spec = WEAPONS[op.weapon];
+    if (spec.opticType === 'none') continue;
+    const t = state.allTargets.find((cand) => cand.id === op.playerId && cand.locked);
+    if (!t) continue;
+
+    const gx = (t.cx + t.w * 0.08) * w;
+    const gy = (t.y + t.h * 0.14) * h;
+    const pulse = 0.85 + 0.15 * Math.sin(nowMs * 0.015);
+    const isSniper = spec.opticType === 'sniper';
+    const r = (isSniper ? 26 : 14) * pulse;
+
+    ctx.save();
+    ctx.translate(gx, gy);
+    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r);
+    grad.addColorStop(0, 'rgba(255, 255, 255, 0.98)');
+    grad.addColorStop(0.25, isSniper ? 'rgba(186, 230, 253, 0.85)' : 'rgba(255, 190, 140, 0.65)');
+    grad.addColorStop(1, 'rgba(186, 230, 253, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Horizontal & vertical optical flare streak
+    ctx.strokeStyle = isSniper ? 'rgba(224, 242, 254, 0.92)' : 'rgba(255, 235, 210, 0.7)';
+    ctx.lineWidth = isSniper ? 2.2 : 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-r * 1.45, 0);
+    ctx.lineTo(r * 1.45, 0);
+    ctx.moveTo(0, -r * 0.85);
+    ctx.lineTo(0, r * 0.85);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
 export function renderArFrame(ctx: CanvasRenderingContext2D, state: RenderFrameState): void {
   const { width: w, height: h } = state;
   ctx.clearRect(0, 0, w, h);
@@ -594,10 +729,12 @@ export function renderArFrame(ctx: CanvasRenderingContext2D, state: RenderFrameS
 
   if (state.isPvp) {
     drawPvpTargetLocks(ctx, state);
+    drawOpponentScopeGlints(ctx, state);
   } else {
     drawArDrones(ctx, state);
   }
 
+  drawMuzzleFlares(ctx, state);
   drawBeamsAndParticles(ctx, state);
 
   // First-person articulated tactical hands & weapon right over the camera feed!

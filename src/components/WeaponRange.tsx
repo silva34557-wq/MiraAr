@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import type { WeaponId } from '../shared/protocol';
 import {
-  WEAPON_LIST,
   WEAPONS,
   ACTIVE_RELOAD_WINDOW_START,
   ACTIVE_RELOAD_WINDOW_END,
@@ -21,6 +20,7 @@ import {
 import { soundEngine } from '../game/audio';
 import { WeaponStageCanvas, type WeaponStageHandle } from './WeaponStageCanvas';
 import { OpticOverlay } from './OpticOverlay';
+import { WeaponSwitcher } from './WeaponSwitcher';
 import type { WeaponStageInputState } from '../game/weaponStage3d';
 import { drawSimulatedArenaBackground, type BeamEffect, type FloatingCallout, type ParticleEffect } from '../game/arRenderer';
 import { useCamera } from '../hooks/useCamera';
@@ -907,23 +907,13 @@ export function WeaponRange({ muted, onToggleMute, onBack }: WeaponRangeProps) {
           </div>
         </div>
 
-        {/* Full-width 5-Weapon Switch Bar so buttons never collide on portrait phones */}
-        <div className="grid w-full grid-cols-5 gap-1.5 sm:flex sm:w-auto sm:gap-2">
-          {WEAPON_LIST.map((w, i) => (
-            <button
-              key={w.id}
-              type="button"
-              onClick={() => selectWeapon(w.id)}
-              className={`min-h-[42px] truncate rounded-lg border px-1.5 text-[11px] font-semibold transition-colors sm:px-3 sm:text-xs ${
-                weapon === w.id
-                  ? 'border-[#FF5A1F] bg-[#FF5A1F]/30 text-white'
-                  : 'border-white/20 bg-[#0B0E11]/85 text-[#CBD4DD] hover:border-white/45'
-              }`}
-            >
-              <span className="sm:hidden">{i + 1}·{w.shortName}</span>
-              <span className="hidden sm:inline">{i + 1} · {w.shortName}</span>
-            </button>
-          ))}
+        {/* Single weapon icon + left/right switch arrows */}
+        <div className="flex items-center justify-between gap-2">
+          <WeaponSwitcher
+            weapon={weapon}
+            ammoByWeapon={infiniteAmmo ? undefined : ammoByWeapon}
+            onSelectWeapon={selectWeapon}
+          />
         </div>
       </div>
     </div>

@@ -8,6 +8,7 @@ interface TitleScreenProps {
   onOpenLobby: () => void;
   onOpenRange: () => void;
   hasInviteCode: string | null;
+  onlineCount?: number;
 }
 
 const DESKTOP_HERO = '/src/assets/images/mira_ar_hero_backdrop_1798228696039.jpg';
@@ -20,6 +21,7 @@ export function TitleScreen({
   onOpenLobby,
   onOpenRange,
   hasInviteCode,
+  onlineCount = 0,
 }: TitleScreenProps) {
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#0B0E11] text-[#F3F5F7]">
@@ -123,6 +125,11 @@ export function TitleScreen({
             >
               <Users className="h-5 w-5 shrink-0" />
               <span>{hasInviteCode ? `Entrar na Sala ${hasInviteCode}` : 'Duelo com Câmera'}</span>
+              {!hasInviteCode && onlineCount > 0 && (
+                <span className="ml-1 rounded bg-black/25 px-1.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-white">
+                  {onlineCount} online
+                </span>
+              )}
             </button>
 
             <button

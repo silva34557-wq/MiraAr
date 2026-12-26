@@ -255,6 +255,77 @@ class SoundEngine {
   }
 
   /**
+   * Distant spatial opponent gunshot with stereo pan, distance attenuation, and atmospheric air roll-off.
+   */
+  public playRemoteShot(weapon: WeaponId, distanceM = 8, pan = 0): void {
+    const bus = this.getBus();
+    if (!bus || !this.noiseBuffer || !this.pinkBuffer) return;
+    const { ctx, out, wet } = bus;
+    const now = ctx.currentTime;
+
+    const d = Math.max(1.5, Math.min(60, Number.isFinite(distanceM) ? distanceM : 8));
+    const att = Math.max(0.14, Math.min(0.88, 1 / (1 + Math.max(0, d - 2.5) * 0.16)));
+    const airCutoff = Math.max(850, 7200 - d * 115);
+
+    const airFilter = ctx.createBiquadFilter();
+    airFilter.type = 'lowpass';
+    airFilter.frequency.setValueAtTime(airCutoff, now);
+
+    const masterAtt = ctx.createGain();
+    masterAtt.gain.value = att;
+
+    let dest: AudioNode = masterAtt;
+    if (typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = Math.max(-0.92, Math.min(0.92, pan));
+      masterAtt.connect(airFilter).connect(panner).connect(out);
+      dest = masterAtt;
+    } else {
+      masterAtt.connect(airFilter).connect(out);
+    }
+
+    if (wet) {
+      const wetSend = ctx.createGain();
+      wetSend.gain.value = Math.min(0.55, 0.18 + d * 0.012);
+      airFilter.connect(wetSend).connect(wet);
+    }
+
+    const spawnBurst = (buf: AudioBuffer, dur: number, fType: BiquadFilterType, f0: number, f1: number, peak: number) => {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = 0.94 + Math.random() * 0.12;
+      const filt = ctx.createBiquadFilter();
+      filt.type = fType;
+      filt.frequency.setValueAtTime(f0, now);
+      if (f1 !== f0) filt.frequency.exponentialRampToValueAtTime(Math.max(50, f1), now + dur);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(peak, now + 0.003);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      src.connect(filt).connect(g).connect(dest);
+      src.start(now);
+      src.stop(now + dur + 0.02);
+    };
+
+    if (weapon === 'pulse') {
+      spawnBurst(this.noiseBuffer, 0.075, 'bandpass', 2200, 560, 0.58);
+      spawnBurst(this.pinkBuffer, 0.14, 'lowpass', 1200, 210, 0.5);
+    } else if (weapon === 'smg') {
+      spawnBurst(this.noiseBuffer, 0.06, 'bandpass', 1850, 440, 0.48);
+      spawnBurst(this.pinkBuffer, 0.1, 'lowpass', 960, 180, 0.42);
+    } else if (weapon === 'carbine') {
+      spawnBurst(this.noiseBuffer, 0.11, 'highpass', 1400, 390, 0.65);
+      spawnBurst(this.pinkBuffer, 0.24, 'lowpass', 1500, 150, 0.68);
+    } else if (weapon === 'rifle') {
+      spawnBurst(this.noiseBuffer, 0.18, 'highpass', 980, 260, 0.85);
+      spawnBurst(this.pinkBuffer, 0.52, 'lowpass', 1350, 95, 0.88);
+    } else {
+      spawnBurst(this.noiseBuffer, 0.18, 'bandpass', 1150, 210, 0.78);
+      spawnBurst(this.pinkBuffer, 0.38, 'lowpass', 900, 90, 0.82);
+    }
+  }
+
+  /**
    * Synchronized multi-stage firearm reload audio (mag out -> mag in -> bolt/slide/pump rack).
    */
   public playReload(weapon: WeaponId = 'pulse', durationMs = 1350): void {
@@ -533,6 +604,12 @@ class SoundEngine {
     this.playTone(659.25, 0.14, 'triangle', 0.14, 0.11);
     this.playTone(783.99, 0.14, 'triangle', 0.14, 0.22);
     this.playTone(1046.5, 0.32, 'sine', 0.16, 0.34);
+  }
+
+  public playInviteChime(): void {
+    this.playTone(783.99, 0.1, 'sine', 0.11, 0);
+    this.playTone(1046.5, 0.16, 'triangle', 0.13, 0.08);
+    this.playTone(1318.5, 0.22, 'sine', 0.09, 0.17);
   }
 
   private playTone(freq: number, dur: number, type: OscillatorType, vol: number, delay: number): void {

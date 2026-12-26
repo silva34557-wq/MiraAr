@@ -80,19 +80,19 @@ const WEAPON_HAND_POSES: Record<WeaponId, WeaponHandPose> = {
   },
   rifle: {
     rightRot: [0, 0.05, 0],
-    leftRot: [0.08, -0.12, 0.16],
+    leftRot: [-0.16, -0.48, 1.38],
     rightShoulderOff: [0.09, -0.12, 0.34],
-    leftShoulderOff: [-0.14, -0.12, 0.36],
+    leftShoulderOff: [-0.14, -0.14, 0.36],
     rightPoleOff: [0.14, -0.18, -0.14],
-    leftPoleOff: [-0.16, -0.17, -0.16],
+    leftPoleOff: [-0.14, -0.22, -0.12],
   },
   scatter: {
     rightRot: [-0.04, 0.04, 0],
-    leftRot: [0.06, -0.1, 0.18],
+    leftRot: [-0.18, -0.42, 1.48],
     rightShoulderOff: [0.09, -0.12, 0.34],
-    leftShoulderOff: [-0.14, -0.12, 0.36],
+    leftShoulderOff: [-0.14, -0.14, 0.36],
     rightPoleOff: [0.14, -0.18, -0.14],
-    leftPoleOff: [-0.16, -0.17, -0.16],
+    leftPoleOff: [-0.14, -0.22, -0.12],
   },
 };
 

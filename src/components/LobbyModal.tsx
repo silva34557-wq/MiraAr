@@ -5,12 +5,14 @@ import {
   Copy,
   Crosshair,
   Play,
+  Send,
   Share2,
   Shield,
   Users,
 } from 'lucide-react';
 import type {
   MatchMode,
+  OnlinePlayerInfo,
   RoomSettings,
   RoomSnapshot,
   VestColorId,
@@ -22,6 +24,10 @@ interface LobbyModalProps {
   connected: boolean;
   room: RoomSnapshot | null;
   playerId: string | null;
+  onlineId: string | null;
+  onlinePlayers: OnlinePlayerInfo[];
+  sentInvites: Record<string, number>;
+  inviteNotice: string | null;
   error: string | null;
   playerName: string;
   vestColor: VestColorId;
@@ -33,10 +39,12 @@ interface LobbyModalProps {
   onCreateRoom: (settings?: Partial<RoomSettings>) => void;
   onJoinRoom: (code: string) => void;
   onLeaveRoom: () => void;
+  onInvitePlayer: (targetId: string) => void;
   onUpdateSettings: (settings: Partial<RoomSettings>) => void;
   onStartMatch: () => void;
   onBack: () => void;
   onClearError: () => void;
+  onClearInviteNotice: () => void;
   onOpenVestBeacon: () => void;
 }
 
@@ -44,6 +52,10 @@ export function LobbyModal({
   connected,
   room,
   playerId,
+  onlineId,
+  onlinePlayers,
+  sentInvites,
+  inviteNotice,
   error,
   playerName,
   vestColor,
@@ -55,10 +67,12 @@ export function LobbyModal({
   onCreateRoom,
   onJoinRoom,
   onLeaveRoom,
+  onInvitePlayer,
   onUpdateSettings,
   onStartMatch,
   onBack,
   onClearError,
+  onClearInviteNotice,
   onOpenVestBeacon,
 }: LobbyModalProps) {
   const [joinCode, setJoinCode] = useState(initialJoinCode);
@@ -66,6 +80,10 @@ export function LobbyModal({
   const [tab, setTab] = useState<'create' | 'join'>(initialJoinCode ? 'join' : 'create');
 
   const isHost = room !== null && playerId === room.hostId;
+  const invitableOnlinePlayers = onlinePlayers.filter(
+    (p) => p.id !== onlineId && (!room || p.roomCode !== room.code),
+  );
+  const availableCount = invitableOnlinePlayers.filter((p) => p.status !== 'in_match').length;
 
   const copyText = async (text: string, kind: 'code' | 'link') => {
     let ok = false;
@@ -145,6 +163,19 @@ export function LobbyModal({
               className="whitespace-nowrap text-xs font-semibold text-red-100 underline"
             >
               Fechar
+            </button>
+          </div>
+        )}
+
+        {inviteNotice && (
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-[#10D68E]/40 bg-[#10D68E]/10 px-4 py-3 text-sm text-[#D1FAE5]">
+            <span>{inviteNotice}</span>
+            <button
+              type="button"
+              onClick={onClearInviteNotice}
+              className="whitespace-nowrap text-xs font-semibold text-[#10D68E] underline"
+            >
+              Ok
             </button>
           </div>
         )}
@@ -231,8 +262,89 @@ export function LobbyModal({
               </div>
             </section>
 
-            {/* Right: Create or Join */}
+            {/* Right: Online Players & Create/Join */}
             <section className="space-y-5 rounded-xl border border-white/12 bg-[#13181D] p-6">
+              {/* Real-time online players directory */}
+              <div className="space-y-3 border-b border-white/10 pb-5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold tracking-wide text-[#F3F5F7]">
+                    Jogadores online agora
+                  </span>
+                  <span className="font-mono text-xs text-[#9AA5B1] tabular-nums">
+                    {invitableOnlinePlayers.length}{' '}
+                    {invitableOnlinePlayers.length === 1 ? 'conectado' : 'conectados'}
+                  </span>
+                </div>
+
+                {invitableOnlinePlayers.length === 0 ? (
+                  <p className="rounded-lg border border-white/8 bg-[#0B0E11]/70 px-3.5 py-3 text-xs leading-relaxed text-[#9AA5B1]">
+                    Nenhum outro jogador aberto no momento. Assim que alguém entrar no MiraAR, aparece aqui automaticamente para você convidar.
+                  </p>
+                ) : (
+                  <div className="max-h-52 divide-y divide-white/8 overflow-y-auto rounded-lg border border-white/10 bg-[#0B0E11]/80 px-3">
+                    {invitableOnlinePlayers.map((op) => {
+                      const preset = VEST_COLORS[op.vestColor];
+                      const wSpec = WEAPON_LIST.find((w) => w.id === op.weapon);
+                      const alreadySent = Boolean(sentInvites[op.id]);
+                      const busyInMatch = op.status === 'in_match';
+                      const statusLabel =
+                        op.status === 'available'
+                          ? 'Disponível'
+                          : op.status === 'in_room'
+                            ? `Na sala ${op.roomCode ?? ''}`
+                            : 'Em duelo';
+                      return (
+                        <div key={op.id} className="flex items-center justify-between gap-3 py-2.5">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              className="h-5 w-5 shrink-0 rounded border border-white/25"
+                              style={{ backgroundColor: preset.hex }}
+                            />
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-semibold text-white">{op.name}</div>
+                              <div className="truncate text-[11px] text-[#9AA5B1]">
+                                <span
+                                  className={
+                                    op.status === 'available'
+                                      ? 'text-[#10D68E]'
+                                      : op.status === 'in_room'
+                                        ? 'text-[#FBBF24]'
+                                        : 'text-[#9AA5B1]'
+                                  }
+                                >
+                                  {statusLabel}
+                                </span>
+                                {wSpec ? ` · ${wSpec.shortName}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!connected || busyInMatch || alreadySent}
+                            onClick={() => onInvitePlayer(op.id)}
+                            className={`flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors ${
+                              alreadySent
+                                ? 'border border-[#10D68E]/40 bg-[#10D68E]/15 text-[#10D68E]'
+                                : busyInMatch
+                                  ? 'border border-white/10 bg-white/5 text-[#6A7682]'
+                                  : 'bg-[#FF5A1F] text-white hover:bg-[#FF6B36] active:scale-[0.98]'
+                            } disabled:cursor-default`}
+                          >
+                            {alreadySent ? <Check className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
+                            <span>{alreadySent ? 'Enviado' : busyInMatch ? 'Ocupado' : 'Convidar'}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {availableCount > 0 && (
+                  <p className="text-[11px] text-[#9AA5B1]">
+                    Ao tocar em <span className="font-semibold text-[#F3F5F7]">Convidar</span>, sua sala é criada na hora e o pedido aparece na tela do jogador.
+                  </p>
+                )}
+              </div>
+
               <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#0B0E11] p-1">
                 <button
                   type="button"
@@ -257,7 +369,7 @@ export function LobbyModal({
               {tab === 'create' ? (
                 <div className="space-y-4">
                   <p className="text-sm leading-relaxed text-[#B6C0CA]">
-                    Gere um código de 4 letras e chame seus amigos que estão com você. Todos apontam a câmera uns para os outros e duelam em tempo real.
+                    Abra uma sala para convidar jogadores online ou compartilhar o código com amigos.
                   </p>
                   <button
                     type="button"
@@ -384,9 +496,84 @@ export function LobbyModal({
 
               {room.players.length < 2 && (
                 <p className="text-sm text-[#FBBF24]">
-                  Compartilhe o código <span className="font-mono font-semibold text-white">{room.code}</span> com outro celular para iniciar o duelo.
+                  Convide um jogador online abaixo ou compartilhe o código{' '}
+                  <span className="font-mono font-semibold text-white">{room.code}</span>.
                 </p>
               )}
+
+              {/* Live Online Players to Invite Directly */}
+              <div className="space-y-2.5 border-t border-white/10 pt-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold tracking-wide text-[#CBD4DD]">
+                    Convidar jogadores online
+                  </span>
+                  <span className="font-mono text-xs text-[#9AA5B1] tabular-nums">
+                    {invitableOnlinePlayers.length} online
+                  </span>
+                </div>
+                {invitableOnlinePlayers.length === 0 ? (
+                  <p className="rounded-lg border border-white/8 bg-[#13181D]/60 px-3.5 py-3 text-xs text-[#9AA5B1]">
+                    Nenhum jogador fora desta sala no momento. Assim que alguém abrir o app, aparece aqui para convidar.
+                  </p>
+                ) : (
+                  <div className="max-h-48 divide-y divide-white/8 overflow-y-auto rounded-lg border border-white/10 bg-[#13181D]/70 px-3">
+                    {invitableOnlinePlayers.map((op) => {
+                      const preset = VEST_COLORS[op.vestColor];
+                      const wSpec = WEAPON_LIST.find((w) => w.id === op.weapon);
+                      const alreadySent = Boolean(sentInvites[op.id]);
+                      const busyInMatch = op.status === 'in_match';
+                      const statusLabel =
+                        op.status === 'available'
+                          ? 'Disponível'
+                          : op.status === 'in_room'
+                            ? `Na sala ${op.roomCode ?? ''}`
+                            : 'Em duelo';
+                      return (
+                        <div key={op.id} className="flex items-center justify-between gap-3 py-2.5">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              className="h-5 w-5 shrink-0 rounded border border-white/25"
+                              style={{ backgroundColor: preset.hex }}
+                            />
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-semibold text-white">{op.name}</div>
+                              <div className="truncate text-[11px] text-[#9AA5B1]">
+                                <span
+                                  className={
+                                    op.status === 'available'
+                                      ? 'text-[#10D68E]'
+                                      : op.status === 'in_room'
+                                        ? 'text-[#FBBF24]'
+                                        : 'text-[#9AA5B1]'
+                                  }
+                                >
+                                  {statusLabel}
+                                </span>
+                                {wSpec ? ` · ${wSpec.shortName}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!connected || busyInMatch || alreadySent || room.players.length >= 8}
+                            onClick={() => onInvitePlayer(op.id)}
+                            className={`flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors ${
+                              alreadySent
+                                ? 'border border-[#10D68E]/40 bg-[#10D68E]/15 text-[#10D68E]'
+                                : busyInMatch
+                                  ? 'border border-white/10 bg-white/5 text-[#6A7682]'
+                                  : 'bg-[#FF5A1F] text-white hover:bg-[#FF6B36] active:scale-[0.98]'
+                            } disabled:cursor-default`}
+                          >
+                            {alreadySent ? <Check className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
+                            <span>{alreadySent ? 'Enviado' : busyInMatch ? 'Ocupado' : 'Convidar'}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* Room Settings & Start CTA */}
