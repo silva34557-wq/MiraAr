@@ -3,6 +3,11 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import type { WeaponId } from '../shared/protocol';
 import { createWeaponMaterialPack, type WeaponMaterialPack } from './weaponMaterials';
 import { buildAllWeapons, type WeaponRig } from './weaponModels';
+import { loadExternalWeaponRig } from './gltfWeaponLoader';
+
+const EXTERNAL_WEAPON_MODELS: Partial<Record<WeaponId, { url: string; targetLength: number }>> = {
+  pulse: { url: '/models/pulse.glb', targetLength: 0.28 },
+};
 
 export interface WeaponStageInputState {
   weapon: WeaponId;
@@ -199,6 +204,31 @@ export class WeaponStage3D {
       rig.root.visible = id === this.activeWeapon;
       this.swayGroup.add(rig.root);
     });
+
+    // Asynchronously upgrade weapons that have a real `.glb` 3D model in /public/models/
+    (Object.entries(EXTERNAL_WEAPON_MODELS) as Array<[WeaponId, { url: string; targetLength: number }]>).forEach(
+      ([id, cfg]) => {
+        void loadExternalWeaponRig(id, cfg.url, maxAniso, cfg.targetLength)
+          .then((glbRig) => {
+            if (this.disposed) {
+              glbRig.dispose();
+              return;
+            }
+            const prev = this.weapons[id];
+            glbRig.root.visible = id === this.activeWeapon;
+            this.swayGroup.add(glbRig.root);
+            this.swayGroup.remove(prev.root);
+            prev.dispose();
+            this.weapons[id] = glbRig;
+            if (!this.isSoftwareGl) {
+              this.renderer.compile(this.scene, this.camera);
+            }
+          })
+          .catch((err) => {
+            console.warn(`Fallback procedural mantido para ${id}:`, err);
+          });
+      },
+    );
 
     // Additive volumetric muzzle flash starburst billboard
     this.flashTex = createMuzzleFlashTexture();
@@ -526,7 +556,14 @@ export class WeaponStage3D {
     const tShot = state.timeSinceShotSec;
     if (rig.slideGroup) {
       const slideRec = tShot < 0.09 ? Math.sin((tShot / 0.09) * Math.PI) * 0.055 : 0;
-      rig.slideGroup.position.z = rig.defaultSlideZ + Math.max(slideRec, actionBackZ);
+      const slideOffset = Math.max(slideRec, actionBackZ);
+      if (rig.slideAxisLocal && rig.defaultSlidePos) {
+        rig.slideGroup.position
+          .copy(rig.defaultSlidePos)
+          .addScaledVector(rig.slideAxisLocal, slideOffset);
+      } else {
+        rig.slideGroup.position.z = rig.defaultSlideZ + slideOffset;
+      }
     }
 
     if (rig.boltGroup) {
@@ -546,7 +583,7 @@ export class WeaponStage3D {
       const pumpCycle =
         tShot > 0.16 && tShot < 0.54 ? Math.sin(((tShot - 0.16) / 0.38) * Math.PI) * 0.088 : 0;
       rig.pumpGroup.position.z = rig.defaultPumpZ + Math.max(pumpCycle, actionBackZ);
-    } else {
+    } else if (!rig.isExternalGlb) {
       rig.leftHandGroup.position.set(
         rig.defaultLeftHandPos.x + leftOffX,
         rig.defaultLeftHandPos.y + leftOffY,
@@ -555,11 +592,17 @@ export class WeaponStage3D {
     }
 
     if (rig.magGroup) {
-      rig.magGroup.position.set(
-        rig.defaultMagPos.x,
-        rig.defaultMagPos.y + magDropY,
-        rig.defaultMagPos.z,
-      );
+      if (rig.magAxisLocal) {
+        rig.magGroup.position
+          .copy(rig.defaultMagPos)
+          .addScaledVector(rig.magAxisLocal, magDropY);
+      } else {
+        rig.magGroup.position.set(
+          rig.defaultMagPos.x,
+          rig.defaultMagPos.y + magDropY,
+          rig.defaultMagPos.z,
+        );
+      }
     }
 
     if (rig.reloadShell) {

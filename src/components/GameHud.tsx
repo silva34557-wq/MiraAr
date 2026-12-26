@@ -48,6 +48,7 @@ interface GameHudProps {
   calibratedHex: string | null;
   muted: boolean;
   killFeedText: string | null;
+  killBanner?: { victim: string; crit: boolean; points: number } | null;
   isSimulatedCamera: boolean;
   detectorStatus?: 'idle' | 'loading' | 'ready' | 'error';
   adsActive: boolean;
@@ -102,6 +103,7 @@ export function GameHud({
   calibratedHex,
   muted,
   killFeedText,
+  killBanner = null,
   isSimulatedCamera,
   detectorStatus = 'idle',
   adsActive,
@@ -252,7 +254,19 @@ export function GameHud({
           </div>
         )}
 
-        {killFeedText && alive && !countdownSec && (
+        {killBanner && alive && !countdownSec && (
+          <div className="animate-panel-in rounded-xl border border-[#FF5A1F]/70 bg-[#0B0E11]/88 px-6 py-3 text-center shadow-2xl">
+            <div className="font-display text-3xl font-extrabold leading-none tracking-wide text-[#FF5A1F]">
+              {killBanner.crit ? 'ELIMINAÇÃO CRÍTICA' : 'ELIMINADO'}
+            </div>
+            <div className="mt-1 flex items-center justify-center gap-2 font-mono text-xs font-semibold tabular-nums text-white">
+              <span>{killBanner.victim}</span>
+              <span className="text-[#10D68E]">+{killBanner.points}</span>
+            </div>
+          </div>
+        )}
+
+        {killFeedText && !killBanner && alive && !countdownSec && (
           <div className="text-sm font-semibold text-[#FBBF24] text-shadow-optic">
             {killFeedText}
           </div>

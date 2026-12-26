@@ -51,6 +51,7 @@ interface InternalPlayer extends PlayerSnapshot {
   lastSeenAt: number;
   hpFloat: number;
   movingUntil: number;
+  headingDeg: number | null;
 }
 
 interface InternalRoom {
@@ -324,6 +325,7 @@ function createPlayer(id: string, name: string, vestColor: VestColorId, weapon: 
     lastSeenAt: Date.now(),
     hpFloat: MAX_HP,
     movingUntil: 0,
+    headingDeg: null,
   };
 }
 
@@ -575,6 +577,13 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       break;
     }
 
+    case 'player:heading': {
+      if (typeof msg.headingDeg === 'number' && Number.isFinite(msg.headingDeg)) {
+        player.headingDeg = ((msg.headingDeg % 360) + 360) % 360;
+      }
+      break;
+    }
+
     case 'shot:fired': {
       if (room.status !== 'playing' || !player.alive) return;
       if (player.swapReadyAt > now) return;
@@ -602,6 +611,9 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       }
 
       const distanceM = clamp(msg.distanceM, 1.5, 60, spec.optimalRangeM);
+      if (typeof msg.headingDeg === 'number' && Number.isFinite(msg.headingDeg)) {
+        player.headingDeg = ((msg.headingDeg % 360) + 360) % 360;
+      }
       let rawQuality = sanitizeHitQuality(msg.hitQuality);
 
       // Anti-exploit: in free_duel, never allow 100% auto-crits without verified aim
@@ -684,6 +696,14 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         player.combo = 0;
       }
 
+      // Compute relative incoming hit direction in victim's screen frame (-PI/2 = front, +PI/2 = behind)
+      let hitAngleRad: number | undefined;
+      if (target && player.headingDeg !== null && target.headingDeg !== null) {
+        const incomingBearing = (player.headingDeg + 180) % 360;
+        const relDeg = ((incomingBearing - target.headingDeg + 540) % 360) - 180;
+        hitAngleRad = -Math.PI * 0.5 + (relDeg * Math.PI) / 180;
+      }
+
       broadcast(room, {
         type: 'combat:shot',
         shooterId: player.id,
@@ -696,6 +716,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         blocked,
         eliminated,
         outOfRange,
+        hitAngleRad,
         distanceM,
         screenX: clamp(msg.screenX, 0, 1, 0.5),
         screenY: clamp(msg.screenY, 0, 1, 0.5),
@@ -822,6 +843,9 @@ async function startServer() {
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', (ws) => {
+    // Disable TCP Nagle buffering so real-time shot/death packets leave immediately
+    const rawSock = (ws as unknown as { _socket?: { setNoDelay?: (on: boolean) => void } })._socket;
+    rawSock?.setNoDelay?.(true);
     ws.on('message', (data) => {
       handleMessage(ws, data.toString());
     });

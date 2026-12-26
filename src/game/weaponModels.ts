@@ -19,6 +19,10 @@ export interface WeaponRig {
   defaultPumpZ: number;
   defaultSlideZ: number;
   defaultBoltZ: number;
+  defaultSlidePos?: THREE.Vector3;
+  slideAxisLocal?: THREE.Vector3;
+  magAxisLocal?: THREE.Vector3;
+  isExternalGlb?: boolean;
   dispose: () => void;
 }
 

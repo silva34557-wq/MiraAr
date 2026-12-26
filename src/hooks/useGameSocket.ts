@@ -10,11 +10,13 @@ interface UseGameSocketOptions {
   onShotEvent?: (ev: ShotResultEvent) => void;
   onReloadResult?: (success: boolean) => void;
   onMatchEnded?: (room: RoomSnapshot, winnerId: string | null) => void;
+  onRoomSync?: (room: RoomSnapshot, playerId: string | null) => void;
 }
 
 export function useGameSocket(options: UseGameSocketOptions = {}) {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const pingTimerRef = useRef<number | null>(null);
   const activeSessionRef = useRef<{ code: string; playerId: string; name: string; vestColor: string; weapon: string } | null>(null);
   const playerIdRef = useRef<string | null>(null);
   const callbacksRef = useRef(options);
@@ -58,6 +60,12 @@ export function useGameSocket(options: UseGameSocketOptions = {}) {
       setConnected(true);
       setError(null);
       ws.send(JSON.stringify({ type: 'ping', clientTime: Date.now() }));
+      if (pingTimerRef.current !== null) window.clearInterval(pingTimerRef.current);
+      pingTimerRef.current = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping', clientTime: Date.now() }));
+        }
+      }, 4000);
       const saved = activeSessionRef.current;
       if (saved) {
         ws.send(
@@ -87,12 +95,14 @@ export function useGameSocket(options: UseGameSocketOptions = {}) {
       } else if (msg.type === 'room:joined') {
         setPlayerId(msg.playerId);
         playerIdRef.current = msg.playerId;
+        callbacksRef.current.onRoomSync?.(msg.room, msg.playerId);
         setRoom(msg.room);
         setError(null);
         syncSessionFromRoom(msg.room, msg.playerId);
       } else if (msg.type === 'room:state') {
+        // Keep RTT-compensated timeOffsetMs intact (updated by ping/pong every 4s)
+        callbacksRef.current.onRoomSync?.(msg.room, playerIdRef.current);
         setRoom(msg.room);
-        setTimeOffsetMs(msg.room.serverTime - Date.now());
         syncSessionFromRoom(msg.room, playerIdRef.current);
       } else if (msg.type === 'room:error') {
         setError(msg.message);
@@ -103,6 +113,7 @@ export function useGameSocket(options: UseGameSocketOptions = {}) {
           callbacksRef.current.onReloadResult?.(msg.success);
         }
       } else if (msg.type === 'match:ended') {
+        callbacksRef.current.onRoomSync?.(msg.room, playerIdRef.current);
         setRoom(msg.room);
         callbacksRef.current.onMatchEnded?.(msg.room, msg.winnerId);
       }
@@ -110,6 +121,10 @@ export function useGameSocket(options: UseGameSocketOptions = {}) {
 
     ws.onclose = () => {
       setConnected(false);
+      if (pingTimerRef.current !== null) {
+        window.clearInterval(pingTimerRef.current);
+        pingTimerRef.current = null;
+      }
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
@@ -171,6 +186,9 @@ export function useGameSocket(options: UseGameSocketOptions = {}) {
       activeSessionRef.current = null;
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
+      }
+      if (pingTimerRef.current !== null) {
+        window.clearInterval(pingTimerRef.current);
       }
       if (wsRef.current) {
         wsRef.current.close();

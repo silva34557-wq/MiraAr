@@ -47,6 +47,13 @@ export interface HitMarkerState {
   blocked: boolean;
 }
 
+export interface DamageArcEffect {
+  /** Screen-space direction angle in radians: -PI/2 = front/top, +PI/2 = behind/bottom, 0 = right, PI = left */
+  angleRad: number;
+  life: number;
+  maxLife: number;
+}
+
 export interface RenderFrameState {
   width: number;
   height: number;
@@ -86,6 +93,7 @@ export interface RenderFrameState {
   maxHp?: number;
   alive?: boolean;
   regenerating?: boolean;
+  damageArcs?: DamageArcEffect[];
 }
 
 export function drawSimulatedArenaBackground(
@@ -613,6 +621,35 @@ export function renderArFrame(ctx: CanvasRenderingContext2D, state: RenderFrameS
 
   if (!state.adsActive) {
     drawReticle(ctx, state);
+  }
+
+  // Directional incoming damage arcs (CoD/Valorant style curved crimson chevrons)
+  if (state.damageArcs && state.damageArcs.length > 0) {
+    const arcR = Math.min(w, h) * 0.255;
+    for (const arc of state.damageArcs) {
+      const t = Math.max(0, Math.min(1, arc.life / arc.maxLife));
+      const alpha = Math.pow(t, 0.72) * 0.92;
+      const halfSpan = 0.42;
+      ctx.save();
+      ctx.translate(w * 0.5, h * 0.5);
+      ctx.rotate(arc.angleRad);
+      ctx.beginPath();
+      ctx.arc(0, 0, arcR + 10, -halfSpan, halfSpan, false);
+      ctx.arc(0, 0, arcR - 4, halfSpan, -halfSpan, true);
+      ctx.closePath();
+      ctx.fillStyle = `rgba(255, 42, 42, ${alpha})`;
+      ctx.fill();
+
+      // Bright inner core pointing sharply toward the shooter's direction
+      ctx.beginPath();
+      ctx.moveTo(arcR + 16, 0);
+      ctx.lineTo(arcR + 6, -9);
+      ctx.lineTo(arcR + 6, 9);
+      ctx.closePath();
+      ctx.fillStyle = `rgba(255, 210, 195, ${alpha * 0.85})`;
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   ctx.restore();

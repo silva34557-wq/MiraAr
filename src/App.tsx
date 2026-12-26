@@ -22,6 +22,7 @@ import type { WeaponStageInputState } from './game/weaponStage3d';
 import {
   renderArFrame,
   type BeamEffect,
+  type DamageArcEffect,
   type FloatingCallout,
   type HitMarkerState,
   type ParticleEffect,
@@ -34,7 +35,7 @@ import type {
   VestColorId,
   WeaponId,
 } from './shared/protocol';
-import { VEST_COLORS, WEAPONS, createFullAmmoMap } from './shared/protocol';
+import { RESPAWN_DURATION_MS, VEST_COLORS, WEAPONS, createFullAmmoMap } from './shared/protocol';
 
 type AppScreen = 'title' | 'lobby' | 'range' | 'pvp_playing' | 'training_playing' | 'match_over';
 
@@ -85,6 +86,7 @@ export default function App() {
   const [weapon, setWeapon] = useState<WeaponId>('pulse');
   const [calibratedTarget, setCalibratedTarget] = useState<CustomColorTarget | null>(null);
   const [killFeedText, setKillFeedText] = useState<string | null>(null);
+  const [killBanner, setKillBanner] = useState<{ victim: string; crit: boolean; points: number } | null>(null);
   const [trainingHud, setTrainingHud] = useState<TrainingSnapshot>(() => new TrainingSimulation().getSnapshot());
   const [clockTick, setClockTick] = useState(() => Date.now());
   const [endedRoom, setEndedRoom] = useState<RoomSnapshot | null>(null);
@@ -111,6 +113,7 @@ export default function App() {
   const beamsRef = useRef<BeamEffect[]>([]);
   const particlesRef = useRef<ParticleEffect[]>([]);
   const calloutsRef = useRef<FloatingCallout[]>([]);
+  const damageArcsRef = useRef<DamageArcEffect[]>([]);
   const recoilRef = useRef(0);
   const shakeRef = useRef(0);
   const muzzleFlashRef = useRef(0);
@@ -122,12 +125,15 @@ export default function App() {
   const lastLockStateRef = useRef(false);
   const lastCountdownRef = useRef<number>(-1);
   const killFeedTimerRef = useRef<number | null>(null);
+  const killBannerTimerRef = useRef<number | null>(null);
   const roomRef = useRef<RoomSnapshot | null>(null);
   const playerIdRef = useRef<string | null>(null);
   const gyroBaseRef = useRef<{ beta: number; gamma: number } | null>(null);
+  const headingDegRef = useRef<number | null>(null);
   const lastLocalShotAtRef = useRef(0);
   const lastEmptyClickAtRef = useRef(0);
   const lastHeartbeatAtRef = useRef(0);
+  const localDeadUntilRef = useRef(0);
   const timeOffsetRef = useRef(0);
   const fireHeldRef = useRef(false);
   const prevPvpReloadingRef = useRef(false);
@@ -164,6 +170,17 @@ export default function App() {
       setKillFeedText(null);
       killFeedTimerRef.current = null;
     }, 2400);
+  }, []);
+
+  const showKillBanner = useCallback((victim: string, crit: boolean, points: number) => {
+    setKillBanner({ victim, crit, points });
+    if (killBannerTimerRef.current !== null) {
+      window.clearTimeout(killBannerTimerRef.current);
+    }
+    killBannerTimerRef.current = window.setTimeout(() => {
+      setKillBanner(null);
+      killBannerTimerRef.current = null;
+    }, 1700);
   }, []);
 
   const spawnBurst = useCallback((x: number, y: number, color: string, count = 12, speed = 0.25) => {
@@ -262,7 +279,14 @@ export default function App() {
           });
         } else if (ev.hitQuality !== 'miss' && ev.damage > 0) {
           soundEngine.playHitMarker(ev.hitQuality === 'crit');
-          if (ev.eliminated) soundEngine.playElimination();
+          if (ev.eliminated) {
+            soundEngine.playElimination();
+            showKillBanner(
+              ev.targetName || 'Rival',
+              ev.hitQuality === 'crit',
+              100 + (ev.hitQuality === 'crit' ? 25 : 0),
+            );
+          }
           hitMarkerRef.current = { active: 1, quality: ev.hitQuality, blocked: false };
           spawnBurst(0.5, 0.48, ev.hitQuality === 'crit' ? '#FF5A1F' : '#F3F5F7', ev.eliminated ? 22 : 12, 0.34);
           calloutsRef.current.push({
@@ -281,9 +305,23 @@ export default function App() {
           soundEngine.playBlocked();
           showTransientFeed('Disparo bloqueado pelo escudo!');
         } else if (ev.damage > 0) {
+          if (ev.eliminated) {
+            // Stop firing instantaneously on lethal packet before React re-renders room:state
+            fireHeldRef.current = false;
+            localDeadUntilRef.current = Date.now() + RESPAWN_DURATION_MS;
+            setOptimisticPvpAmmo(null);
+          }
           soundEngine.playIncomingHit(ev.eliminated);
           damageFlashRef.current = ev.eliminated ? 1 : 0.8;
           shakeRef.current = Math.max(shakeRef.current, ev.eliminated ? 14 : 9);
+          damageArcsRef.current.push({
+            angleRad:
+              typeof ev.hitAngleRad === 'number'
+                ? ev.hitAngleRad
+                : -Math.PI * 0.5 + (Math.random() - 0.5) * 1.4,
+            life: 1.15,
+            maxLife: 1.15,
+          });
           showTransientFeed(
             ev.eliminated ? `${ev.shooterName} eliminou você!` : `Atingido por ${ev.shooterName} (-${ev.damage})`,
           );
@@ -293,7 +331,7 @@ export default function App() {
         showTransientFeed(`${ev.shooterName} eliminou ${ev.targetName}`);
       }
     },
-    [showTransientFeed, spawnBurst],
+    [showTransientFeed, showKillBanner, spawnBurst],
   );
 
   const handleReloadResult = useCallback(
@@ -329,6 +367,9 @@ export default function App() {
 
   const handleMatchEnded = useCallback((finalRoom: RoomSnapshot) => {
     fireHeldRef.current = false;
+    localDeadUntilRef.current = 0;
+    damageArcsRef.current = [];
+    setKillBanner(null);
     setAdsActive(false);
     setHighZoom(false);
     setEndedRoom(finalRoom);
@@ -338,10 +379,24 @@ export default function App() {
     soundEngine.playVictory();
   }, []);
 
+  const handleRoomSync = useCallback((nextRoom: RoomSnapshot, myId: string | null) => {
+    roomRef.current = nextRoom;
+    if (!myId) return;
+    const me = nextRoom.players.find((p) => p.id === myId);
+    if (!me) return;
+    if (me.alive) {
+      localDeadUntilRef.current = 0;
+    } else {
+      fireHeldRef.current = false;
+      localDeadUntilRef.current = Math.max(localDeadUntilRef.current, Date.now() + 250);
+    }
+  }, []);
+
   const socket = useGameSocket({
     onShotEvent: handleShotEvent,
     onReloadResult: handleReloadResult,
     onMatchEnded: handleMatchEnded,
+    onRoomSync: handleRoomSync,
   });
 
   roomRef.current = socket.room;
@@ -370,6 +425,9 @@ export default function App() {
     }
 
     if ((r.status === 'countdown' || r.status === 'playing') && screen === 'lobby') {
+      localDeadUntilRef.current = 0;
+      damageArcsRef.current = [];
+      setKillBanner(null);
       setLastActiveMode('pvp');
       setScreen('pvp_playing');
       setPaused(false);
@@ -379,6 +437,9 @@ export default function App() {
       void camera.startCamera();
     } else if (r.status === 'lobby' && (screen === 'pvp_playing' || screen === 'match_over')) {
       fireHeldRef.current = false;
+      localDeadUntilRef.current = 0;
+      damageArcsRef.current = [];
+      setKillBanner(null);
       setAdsActive(false);
       setHighZoom(false);
       setScreen('lobby');
@@ -435,6 +496,8 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      if (killFeedTimerRef.current !== null) window.clearTimeout(killFeedTimerRef.current);
+      if (killBannerTimerRef.current !== null) window.clearTimeout(killBannerTimerRef.current);
       visionRef.current?.dispose();
     };
   }, []);
@@ -460,7 +523,7 @@ export default function App() {
     };
   }, []);
 
-  // Gyroscope parallax in Training mode
+  // Gyroscope parallax in Training mode & compass heading telemetry in PvP
   useEffect(() => {
     if (screen !== 'training_playing') return;
     gyroBaseRef.current = null;
@@ -480,6 +543,39 @@ export default function App() {
     window.addEventListener('deviceorientation', onOrient);
     return () => window.removeEventListener('deviceorientation', onOrient);
   }, [screen]);
+
+  useEffect(() => {
+    if (screen !== 'pvp_playing') {
+      headingDegRef.current = null;
+      return;
+    }
+    let lastSentAt = 0;
+    let lastSentHeading: number | null = null;
+    const onOrient = (ev: DeviceOrientationEvent) => {
+      const webkitCompass = (ev as DeviceOrientationEvent & { webkitCompassHeading?: number }).webkitCompassHeading;
+      let heading: number | null = null;
+      if (typeof webkitCompass === 'number' && Number.isFinite(webkitCompass)) {
+        heading = ((webkitCompass % 360) + 360) % 360;
+      } else if (typeof ev.alpha === 'number' && Number.isFinite(ev.alpha)) {
+        // Convert CCW device alpha into clockwise compass bearing matching server hitAngleRad
+        heading = ((360 - ev.alpha) % 360 + 360) % 360;
+      }
+      if (heading === null) return;
+      headingDegRef.current = heading;
+      const now = Date.now();
+      const delta =
+        lastSentHeading === null
+          ? 360
+          : Math.abs((((heading - lastSentHeading + 540) % 360) - 180));
+      if (now - lastSentAt >= 250 && delta >= 6) {
+        lastSentAt = now;
+        lastSentHeading = heading;
+        socket.send({ type: 'player:heading', headingDeg: Math.round(heading) });
+      }
+    };
+    window.addEventListener('deviceorientation', onOrient);
+    return () => window.removeEventListener('deviceorientation', onOrient);
+  }, [screen, socket]);
 
   // Detect physical movement/running via phone accelerometer to accelerate health recovery
   useEffect(() => {
@@ -576,6 +672,9 @@ export default function App() {
     setEndedRoom(null);
     setAdsActive(false);
     setHighZoom(false);
+    localDeadUntilRef.current = 0;
+    damageArcsRef.current = [];
+    setKillBanner(null);
     fireHeldRef.current = false;
     reticleRef.current = { x: 0.5, y: 0.5 };
     setScreen('training_playing');
@@ -750,7 +849,12 @@ export default function App() {
           });
         } else if (result.hitQuality !== 'miss') {
           soundEngine.playHitMarker(result.hitQuality === 'crit');
-          if (result.killed) soundEngine.playElimination();
+          if (result.killed) {
+            soundEngine.playElimination();
+            if (result.targetArchetype === 'armored') {
+              showKillBanner('Drone Blindado', result.hitQuality === 'crit', 150);
+            }
+          }
           hitMarkerRef.current = { active: 1, quality: result.hitQuality, blocked: false };
           spawnBurst(
             screenImpactX,
@@ -781,6 +885,7 @@ export default function App() {
       }
 
       if (curScreen === 'pvp_playing') {
+        if (now < localDeadUntilRef.current) return;
         const r = roomRef.current;
         if (!r || r.status !== 'playing') return;
         const me = r.players.find((p) => p.id === playerIdRef.current);
@@ -839,10 +944,11 @@ export default function App() {
           distanceM,
           screenX: targetX,
           screenY: targetY,
+          headingDeg: headingDegRef.current ?? undefined,
         });
       }
     },
-    [socket, spawnBurst, spawnShotBeams, playThrottledEmptyClick, showTransientFeed, optimisticPvpAmmo, getEffectiveZoom],
+    [socket, spawnBurst, spawnShotBeams, playThrottledEmptyClick, showTransientFeed, showKillBanner, optimisticPvpAmmo, getEffectiveZoom],
   );
   handleFireRef.current = handleFire;
 
@@ -861,7 +967,12 @@ export default function App() {
       const nowMs = Date.now();
 
       // Continuous fire while holding button/Space on automatic weapon
-      if (fireHeldRef.current && !pausedRef.current && WEAPONS[weaponRef.current].automatic) {
+      if (
+        fireHeldRef.current &&
+        !pausedRef.current &&
+        nowMs >= localDeadUntilRef.current &&
+        WEAPONS[weaponRef.current].automatic
+      ) {
         handleFireRef.current();
       }
 
@@ -902,6 +1013,10 @@ export default function App() {
         c.life -= dt;
         if (c.life <= 0) calloutsRef.current.splice(i, 1);
       }
+      for (let i = damageArcsRef.current.length - 1; i >= 0; i--) {
+        damageArcsRef.current[i].life -= dt;
+        if (damageArcsRef.current[i].life <= 0) damageArcsRef.current.splice(i, 1);
+      }
 
       const shakeX = shakeRef.current > 0.2 ? (Math.random() - 0.5) * shakeRef.current * 2 : 0;
       const shakeY = shakeRef.current > 0.2 ? (Math.random() - 0.5) * shakeRef.current * 2 : 0;
@@ -933,6 +1048,11 @@ export default function App() {
                 soundEngine.playIncomingHit(sim.gameOver);
                 damageFlashRef.current = 0.85;
                 shakeRef.current = Math.max(shakeRef.current, 10);
+                damageArcsRef.current.push({
+                  angleRad: Math.atan2(sy - 0.5, sx - 0.5),
+                  life: 1.15,
+                  maxLife: 1.15,
+                });
                 calloutsRef.current.push({
                   x: 0.5,
                   y: 0.36,
@@ -1006,6 +1126,7 @@ export default function App() {
           maxHp: sim.maxHp,
           alive: !sim.gameOver,
           regenerating: sim.regenerating,
+          damageArcs: damageArcsRef.current,
         });
 
         if (
@@ -1118,13 +1239,20 @@ export default function App() {
           adsZoom: getEffectiveZoom(myWeapon),
           hp: me?.hp ?? 100,
           maxHp: me?.maxHp ?? 100,
-          alive: me?.alive ?? true,
+          alive: (me?.alive ?? true) && nowMs >= localDeadUntilRef.current,
           regenerating: Boolean(me?.regenerating),
+          damageArcs: damageArcsRef.current,
         });
 
         const pvpHp = me?.hp ?? 100;
         const pvpMaxHp = Math.max(1, me?.maxHp ?? 100);
-        if (!pausedRef.current && me?.alive && pvpHp > 0 && pvpHp / pvpMaxHp <= 0.42) {
+        if (
+          !pausedRef.current &&
+          me?.alive &&
+          nowMs >= localDeadUntilRef.current &&
+          pvpHp > 0 &&
+          pvpHp / pvpMaxHp <= 0.42
+        ) {
           const ratio = pvpHp / pvpMaxHp;
           const intervalMs = Math.max(540, 540 + (ratio / 0.42) * 560);
           if (nowMs - lastHeartbeatAtRef.current >= intervalMs) {
@@ -1196,6 +1324,9 @@ export default function App() {
 
   const handleReturnToTitle = useCallback(() => {
     fireHeldRef.current = false;
+    localDeadUntilRef.current = 0;
+    damageArcsRef.current = [];
+    setKillBanner(null);
     setAdsActive(false);
     setHighZoom(false);
     if (socket.room) socket.leaveRoom();
@@ -1262,7 +1393,9 @@ export default function App() {
   const effectiveAds = adsActive && activeSpec.opticType !== 'none';
   const curHp = screen === 'pvp_playing' ? (mePvp?.hp ?? 100) : trainingHud.hp;
   const curMaxHp = Math.max(1, screen === 'pvp_playing' ? (mePvp?.maxHp ?? 100) : trainingHud.maxHp);
-  const curAlive = screen === 'pvp_playing' ? (mePvp?.alive ?? true) : !trainingHud.gameOver;
+  const curAlive =
+    (screen === 'pvp_playing' ? (mePvp?.alive ?? true) : !trainingHud.gameOver) &&
+    clockTick >= localDeadUntilRef.current;
   const curRegenerating = screen === 'pvp_playing' ? Boolean(mePvp?.regenerating) : trainingHud.regenerating;
   const injuryRatio = Math.max(0, Math.min(1, 1 - curHp / curMaxHp));
   const opticalZoom = effectiveAds
@@ -1499,15 +1632,18 @@ export default function App() {
             opponentHp={oppPvp?.hp}
             opponentMaxHp={oppPvp?.maxHp}
             opponentKills={oppPvp?.kills}
-            alive={screen === 'pvp_playing' ? (mePvp?.alive ?? true) : !trainingHud.gameOver}
+            alive={curAlive}
             respawnSec={
               mePvp && !mePvp.alive && mePvp.respawnAt > serverNow
                 ? Math.ceil((mePvp.respawnAt - serverNow) / 1000)
-                : 0
+                : !curAlive && screen === 'pvp_playing' && localDeadUntilRef.current > clockTick
+                  ? Math.ceil((localDeadUntilRef.current - clockTick) / 1000)
+                  : 0
             }
             calibratedHex={calibratedTarget?.hex ?? null}
             muted={muted}
             killFeedText={killFeedText}
+            killBanner={killBanner}
             isSimulatedCamera={camera.isSimulated}
             detectorStatus={detectorStatus}
             adsActive={effectiveAds}

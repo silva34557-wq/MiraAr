@@ -303,6 +303,7 @@ export interface ShotResultEvent {
   blocked: boolean;
   eliminated: boolean;
   outOfRange?: boolean;
+  hitAngleRad?: number;
   distanceM: number;
   screenX: number;
   screenY: number;
@@ -323,6 +324,7 @@ export type ClientMessage =
       hitQuality: HitQuality;
       targetId?: string;
       distanceM?: number;
+      headingDeg?: number;
       screenX: number;
       screenY: number;
     }
@@ -330,6 +332,7 @@ export type ClientMessage =
   | { type: 'player:active_reload' }
   | { type: 'player:shield' }
   | { type: 'player:movement'; moving: boolean }
+  | { type: 'player:heading'; headingDeg: number }
   | { type: 'ping'; clientTime: number };
 
 export type ServerMessage =

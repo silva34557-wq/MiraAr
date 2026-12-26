@@ -439,9 +439,44 @@ class SoundEngine {
   }
 
   public playElimination(): void {
-    this.playTone(523.25, 0.11, 'triangle', 0.14, 0);
-    this.playTone(659.25, 0.11, 'triangle', 0.14, 0.07);
-    this.playTone(1046.5, 0.2, 'sine', 0.16, 0.14);
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate([45, 25, 85]);
+      } catch {
+        // ignore
+      }
+    }
+    const bus = this.getBus();
+    if (!bus) return;
+    const { ctx, out } = bus;
+    const now = ctx.currentTime;
+
+    // Punchy low confirmation thump
+    this.makeSubPunch(190, 52, 0.22, 0.28, 0);
+
+    // Crisp metallic double kill-confirm chime (classic FPS frag cue)
+    const notes = [
+      { f: 1174.66, d: 0.14, v: 0.2, t: 0 },     // D6
+      { f: 1760.0, d: 0.22, v: 0.19, t: 0.055 }, // A6
+      { f: 2349.32, d: 0.28, v: 0.13, t: 0.11 }, // D7 shimmer
+    ];
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(n.f, now + n.t);
+      gain.gain.setValueAtTime(0.0001, now + n.t);
+      gain.gain.linearRampToValueAtTime(n.v, now + n.t + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + n.t + n.d);
+      osc.connect(gain).connect(out);
+      osc.start(now + n.t);
+      osc.stop(now + n.t + n.d + 0.02);
+    }
+
+    // Crisp confirmation snap
+    if (this.noiseBuffer) {
+      this.makeNoiseLayer(this.noiseBuffer, 0, 0.055, 'highpass', 3200, 1800, 1.0, 0.3, 0.18);
+    }
   }
 
   public playShieldOn(): void {
