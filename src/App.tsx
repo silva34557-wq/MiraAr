@@ -73,6 +73,30 @@ function getInviteCodeFromUrl(): string | null {
   return null;
 }
 
+/** Requests iOS 13+ Safari motion & compass permissions inside a user gesture (no-op elsewhere). */
+function requestSensorPermissions(): void {
+  try {
+    const orientApi = DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<'granted' | 'denied'>;
+    };
+    if (typeof orientApi?.requestPermission === 'function') {
+      void orientApi.requestPermission().catch(() => {});
+    }
+  } catch {
+    // ignore unsupported browsers
+  }
+  try {
+    const motionApi = DeviceMotionEvent as unknown as {
+      requestPermission?: () => Promise<'granted' | 'denied'>;
+    };
+    if (typeof motionApi?.requestPermission === 'function') {
+      void motionApi.requestPermission().catch(() => {});
+    }
+  } catch {
+    // ignore unsupported browsers
+  }
+}
+
 export default function App() {
   const [inviteCode] = useState<string | null>(() => getInviteCodeFromUrl());
   const [screen, setScreen] = useState<AppScreen>('title');
@@ -133,6 +157,8 @@ export default function App() {
   const lastLocalShotAtRef = useRef(0);
   const lastEmptyClickAtRef = useRef(0);
   const lastHeartbeatAtRef = useRef(0);
+  const lastMotionAtRef = useRef(0);
+  const runIntensityRef = useRef(0);
   const localDeadUntilRef = useRef(0);
   const timeOffsetRef = useRef(0);
   const fireHeldRef = useRef(false);
@@ -424,7 +450,7 @@ export default function App() {
       }
     }
 
-    if ((r.status === 'countdown' || r.status === 'playing') && screen === 'lobby') {
+    if ((r.status === 'countdown' || r.status === 'playing') && (screen === 'lobby' || screen === 'title')) {
       localDeadUntilRef.current = 0;
       damageArcsRef.current = [];
       setKillBanner(null);
@@ -435,7 +461,7 @@ export default function App() {
       setOptimisticPvpAmmo(null);
       reticleRef.current = { x: 0.5, y: 0.5 };
       void camera.startCamera();
-    } else if (r.status === 'lobby' && (screen === 'pvp_playing' || screen === 'match_over')) {
+    } else if (r.status === 'lobby' && (screen === 'pvp_playing' || screen === 'match_over' || screen === 'title')) {
       fireHeldRef.current = false;
       localDeadUntilRef.current = 0;
       damageArcsRef.current = [];
@@ -460,6 +486,9 @@ export default function App() {
       const now = Date.now();
       setClockTick(now);
       if (visionRef.current) {
+        if (screen === 'pvp_playing') {
+          visionRef.current.ensurePersonDetector();
+        }
         const st = visionRef.current.getDetectorStatus();
         setDetectorStatus((prev) => (prev === st ? prev : st));
       }
@@ -551,13 +580,17 @@ export default function App() {
     }
     let lastSentAt = 0;
     let lastSentHeading: number | null = null;
-    const onOrient = (ev: DeviceOrientationEvent) => {
+    let hasAbsoluteEvent = false;
+    const handleHeadingEvent = (ev: DeviceOrientationEvent, isAbsoluteSource: boolean) => {
+      if (isAbsoluteSource) hasAbsoluteEvent = true;
+      else if (hasAbsoluteEvent) return;
+
       const webkitCompass = (ev as DeviceOrientationEvent & { webkitCompassHeading?: number }).webkitCompassHeading;
       let heading: number | null = null;
       if (typeof webkitCompass === 'number' && Number.isFinite(webkitCompass)) {
         heading = ((webkitCompass % 360) + 360) % 360;
       } else if (typeof ev.alpha === 'number' && Number.isFinite(ev.alpha)) {
-        // Convert CCW device alpha into clockwise compass bearing matching server hitAngleRad
+        // Convert CCW device alpha into clockwise true compass bearing matching server hitAngleRad
         heading = ((360 - ev.alpha) % 360 + 360) % 360;
       }
       if (heading === null) return;
@@ -573,8 +606,14 @@ export default function App() {
         socket.send({ type: 'player:heading', headingDeg: Math.round(heading) });
       }
     };
-    window.addEventListener('deviceorientation', onOrient);
-    return () => window.removeEventListener('deviceorientation', onOrient);
+    const onAbsolute = (ev: Event) => handleHeadingEvent(ev as DeviceOrientationEvent, true);
+    const onRelative = (ev: DeviceOrientationEvent) => handleHeadingEvent(ev, Boolean(ev.absolute));
+    window.addEventListener('deviceorientationabsolute', onAbsolute);
+    window.addEventListener('deviceorientation', onRelative);
+    return () => {
+      window.removeEventListener('deviceorientationabsolute', onAbsolute);
+      window.removeEventListener('deviceorientation', onRelative);
+    };
   }, [screen, socket]);
 
   // Detect physical movement/running via phone accelerometer to accelerate health recovery
@@ -586,8 +625,14 @@ export default function App() {
       const acc = ev.acceleration ?? ev.accelerationIncludingGravity;
       if (!acc || acc.x === null || acc.y === null || acc.z === null) return;
       const mag = Math.hypot(acc.x, acc.y, acc.z);
-      const isMoving = ev.acceleration ? mag > 1.7 : Math.abs(mag - 9.81) > 2.1;
+      const deltaMag = ev.acceleration ? mag : Math.abs(mag - 9.81);
+      const isMoving = ev.acceleration ? deltaMag > 1.7 : deltaMag > 2.1;
       const now = Date.now();
+      if (isMoving) {
+        lastMotionAtRef.current = now;
+        const nextIntensity = Math.max(0.25, Math.min(1, deltaMag / 5.5));
+        runIntensityRef.current = Math.max(runIntensityRef.current, nextIntensity);
+      }
       if (screenRef.current === 'training_playing' && trainingRef.current && isMoving) {
         trainingRef.current.setMoving(true, now);
       }
@@ -664,6 +709,7 @@ export default function App() {
 
   const handleStartTraining = useCallback(async () => {
     soundEngine.unlock();
+    requestSensorPermissions();
     const sim = trainingRef.current!;
     sim.reset(weaponRef.current);
     setTrainingHud(sim.getSnapshot());
@@ -683,6 +729,7 @@ export default function App() {
 
   const handleOpenLobby = useCallback(() => {
     soundEngine.unlock();
+    requestSensorPermissions();
     setScreen('lobby');
   }, []);
 
@@ -825,6 +872,8 @@ export default function App() {
           return;
         }
         soundEngine.playShot(sim.weapon);
+        const remAmmo = sim.ammoByWeapon[sim.weapon] ?? 0;
+        soundEngine.playLowAmmoTick(remAmmo, WEAPONS[sim.weapon].magazineSize);
         weaponStageRef.current?.triggerShot(sim.weapon);
         if (result.startedReload) {
           window.setTimeout(() => soundEngine.playReload(sim.weapon, sim.reloadingDurationMs), 120);
@@ -910,6 +959,7 @@ export default function App() {
 
         const nextLocalAmmo = Math.max(0, localAmmo - 1);
         setOptimisticPvpAmmo(nextLocalAmmo);
+        soundEngine.playLowAmmoTick(nextLocalAmmo, spec.magazineSize);
         if (nextLocalAmmo === 0) {
           window.setTimeout(() => soundEngine.playReload(me.weapon, spec.reloadMs), 120);
         }
@@ -1340,6 +1390,8 @@ export default function App() {
   const getWeaponStageState = useCallback((): WeaponStageInputState => {
     const nowMs = Date.now();
     const curScreen = screenRef.current;
+    const motionAgeMs = nowMs - lastMotionAtRef.current;
+    const activeRun = motionAgeMs < 950 ? runIntensityRef.current * Math.max(0, 1 - motionAgeMs / 950) : 0;
     if (curScreen === 'training_playing' && trainingRef.current) {
       const sim = trainingRef.current;
       const spec = WEAPONS[sim.weapon];
@@ -1356,6 +1408,7 @@ export default function App() {
         reticleY: reticleRef.current.y,
         swayX: sim.lookOffsetX * 2.2,
         swayY: sim.lookOffsetY * 2.2,
+        runIntensity: activeRun,
         adsActive: adsActiveRef.current && spec.opticType !== 'none',
         videoEl: isSimulatedRef.current ? null : camera.videoRef.current,
       };
@@ -1379,6 +1432,7 @@ export default function App() {
         reticleY: 0.5,
         swayX: 0,
         swayY: 0,
+        runIntensity: activeRun,
         adsActive: adsActiveRef.current && spec.opticType !== 'none',
         videoEl: isSimulatedRef.current ? null : camera.videoRef.current,
       };
@@ -1460,6 +1514,7 @@ export default function App() {
           onChangeWeapon={handleSelectWeapon}
           onCreateRoom={(settings) => {
             soundEngine.unlock();
+            requestSensorPermissions();
             socket.send({
               type: 'room:create',
               name: playerName || 'Jogador',
@@ -1470,6 +1525,7 @@ export default function App() {
           }}
           onJoinRoom={(code) => {
             soundEngine.unlock();
+            requestSensorPermissions();
             socket.send({
               type: 'room:join',
               code,
@@ -1482,6 +1538,7 @@ export default function App() {
           onUpdateSettings={(settings) => socket.send({ type: 'match:configure', settings })}
           onStartMatch={() => {
             soundEngine.unlock();
+            requestSensorPermissions();
             socket.send({ type: 'match:start' });
           }}
           onBack={handleReturnToTitle}
@@ -1646,6 +1703,7 @@ export default function App() {
             killBanner={killBanner}
             isSimulatedCamera={camera.isSimulated}
             detectorStatus={detectorStatus}
+            connected={socket.connected}
             adsActive={effectiveAds}
             onToggleAds={() => {
               if (activeSpec.opticType !== 'none') setAdsActive((v) => !v);

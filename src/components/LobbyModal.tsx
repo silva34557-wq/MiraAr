@@ -68,12 +68,28 @@ export function LobbyModal({
   const isHost = room !== null && playerId === room.hostId;
 
   const copyText = async (text: string, kind: 'code' | 'link') => {
+    let ok = false;
     try {
       await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
       setCopied(kind);
       window.setTimeout(() => setCopied(null), 1600);
-    } catch {
-      // Fallback ignored in restricted frames
     }
   };
 

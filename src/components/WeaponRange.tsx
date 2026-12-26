@@ -295,6 +295,7 @@ export function WeaponRange({ muted, onToggleMute, onBack }: WeaponRangeProps) {
       const nextAmmo = Math.max(0, curAmmo - 1);
       ammoRef.current = { ...ammoRef.current, [wId]: nextAmmo };
       setAmmoByWeapon({ ...ammoRef.current });
+      soundEngine.playLowAmmoTick(nextAmmo, spec.magazineSize);
       if (nextAmmo === 0) {
         window.setTimeout(() => startReload(), 110);
       }

@@ -51,6 +51,7 @@ interface GameHudProps {
   killBanner?: { victim: string; crit: boolean; points: number } | null;
   isSimulatedCamera: boolean;
   detectorStatus?: 'idle' | 'loading' | 'ready' | 'error';
+  connected?: boolean;
   adsActive: boolean;
   onToggleAds: () => void;
   onFireStart: () => void;
@@ -106,6 +107,7 @@ export function GameHud({
   killBanner = null,
   isSimulatedCamera,
   detectorStatus = 'idle',
+  connected = true,
   adsActive,
   onToggleAds,
   onFireStart,
@@ -156,6 +158,11 @@ export function GameHud({
               }}
             />
           </div>
+          {mode === 'pvp' && !connected && (
+            <span className="text-[11px] font-semibold text-[#FBBF24] text-shadow-optic">
+              Reconectando...
+            </span>
+          )}
           {isSimulatedCamera && (
             <span className="text-[11px] font-medium text-[#FBBF24] text-shadow-optic">
               Arena virtual

@@ -29,17 +29,34 @@ function disposeObjectTree(root: THREE.Object3D): void {
   });
 }
 
-function findNodeByNames(root: THREE.Object3D, names: string[]): THREE.Object3D | null {
+function findNodeByNames(root: THREE.Object3D, patterns: string[]): THREE.Object3D | null {
   let found: THREE.Object3D | null = null;
-  const lowers = names.map((n) => n.toLowerCase());
+  const lowers = patterns.map((n) => n.toLowerCase());
+  // Exact match first, then substring match
   root.traverse((obj) => {
     if (found) return;
     const n = (obj.name || '').toLowerCase();
-    if (lowers.includes(n)) {
-      found = obj;
-    }
+    if (lowers.includes(n)) found = obj;
+  });
+  if (found) return found;
+  root.traverse((obj) => {
+    if (found) return;
+    const n = (obj.name || '').toLowerCase();
+    if (lowers.some((p) => n.includes(p))) found = obj;
   });
   return found;
+}
+
+function findNodesMatching(root: THREE.Object3D, matchers: string[]): THREE.Object3D[] {
+  const out: THREE.Object3D[] = [];
+  const lowers = matchers.map((m) => m.toLowerCase());
+  root.traverse((obj) => {
+    const n = (obj.name || '').toLowerCase();
+    if (lowers.some((m) => n.includes(m))) {
+      out.push(obj);
+    }
+  });
+  return out;
 }
 
 /**
@@ -96,11 +113,11 @@ export async function loadExternalWeaponRig(
       if (!std) continue;
       if (std.isMeshStandardMaterial) {
         const lowerName = (std.name || '').toLowerCase();
-        if (lowerName.includes('metal')) {
+        if (lowerName.includes('metal') || lowerName.includes('steel') || lowerName.includes('graphite')) {
           std.envMapIntensity = 1.35;
-          std.roughness = Math.min(std.roughness, 0.52);
+          std.roughness = Math.min(std.roughness, 0.54);
         } else {
-          std.envMapIntensity = 0.9;
+          std.envMapIntensity = 0.95;
         }
       }
       const maps = [std.map, std.normalMap, std.roughnessMap, std.metalnessMap, std.aoMap];
@@ -150,42 +167,47 @@ export async function loadExternalWeaponRig(
   const scaleFactor = targetLengthMeters / maxDim;
   modelWrap.scale.setScalar(scaleFactor);
 
-  // Place horizontal center at X=0, barrel upper body near Y=+0.015, and rear-center grip near Z=+0.01
+  // Center X, frame receiver/sights naturally above HUD, and keep long stocks ahead of camera near plane
+  const zLead = weaponId === 'pulse' ? -0.05 : -0.14;
   modelWrap.position.set(
     -center.x * scaleFactor,
     -(center.y + size.y * 0.08) * scaleFactor,
-    -center.z * scaleFactor - 0.05,
+    -center.z * scaleFactor + zLead,
   );
   root.updateMatrixWorld(true);
 
   const rootWorldInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
 
-  // Compute exact muzzle & ejection port anchors from the actual GL_Barrel / GL_Slide geometry
-  const barrelNode = findNodeByNames(sceneRoot, ['GL_Barrel', 'Barrel', 'barrel']);
-  const slideNode = findNodeByNames(sceneRoot, ['GL_Slide', 'Slide', 'slide']);
-  const magNode = findNodeByNames(sceneRoot, ['GL_Magazine', 'Magazine', 'Mag', 'mag']);
+  // Compute exact muzzle & ejection port anchors from barrel / slide / port geometry
+  const barrelNode = findNodeByNames(sceneRoot, ['GL_Barrel', 'Front tube', 'Barrel', 'Muzzle']);
+  const slidePrimary = findNodeByNames(sceneRoot, ['GL_Slide', 'Charging handle', 'Slide']);
+  const portNode = findNodeByNames(sceneRoot, ['Port / recessed moving', 'Port / shallow closed', 'GL_Slide']);
 
   const muzzleAnchor = new THREE.Object3D();
   if (barrelNode) {
     const bBox = new THREE.Box3().setFromObject(barrelNode);
     const bCenter = new THREE.Vector3();
     bBox.getCenter(bCenter);
-    muzzleAnchor.position.set(bCenter.x, bCenter.y, bBox.min.z - 0.01);
+    muzzleAnchor.position.set(bCenter.x, bCenter.y, bBox.min.z - 0.012);
     root.worldToLocal(muzzleAnchor.position);
   } else {
-    muzzleAnchor.position.set(0, 0.024, -targetLengthMeters * 0.72);
+    const worldBox = new THREE.Box3().setFromObject(modelWrap);
+    const wCenter = new THREE.Vector3();
+    worldBox.getCenter(wCenter);
+    muzzleAnchor.position.set(wCenter.x, wCenter.y + 0.03, worldBox.min.z - 0.012);
+    root.worldToLocal(muzzleAnchor.position);
   }
   root.add(muzzleAnchor);
 
   const ejectionAnchor = new THREE.Object3D();
-  if (slideNode) {
-    const sBox = new THREE.Box3().setFromObject(slideNode);
+  if (portNode) {
+    const sBox = new THREE.Box3().setFromObject(portNode);
     const sCenter = new THREE.Vector3();
     sBox.getCenter(sCenter);
     ejectionAnchor.position.set(
       sBox.max.x + 0.008,
-      sCenter.y + (sBox.max.y - sBox.min.y) * 0.16,
-      sBox.min.z + (sBox.max.z - sBox.min.z) * 0.42,
+      sCenter.y + (sBox.max.y - sBox.min.y) * 0.14,
+      sBox.min.z + (sBox.max.z - sBox.min.z) * 0.44,
     );
     root.worldToLocal(ejectionAnchor.position);
   } else {
@@ -193,15 +215,57 @@ export async function loadExternalWeaponRig(
   }
   root.add(ejectionAnchor);
 
-  // Map animated mechanical groups with exact parent-local travel vectors
-  const defaultSlidePos = slideNode ? slideNode.position.clone() : undefined;
-  const slideAxisLocal = slideNode
-    ? computeParentLocalAxis(slideNode, rootWorldInv, new THREE.Vector3(0, 0, 1), 1)
+  // Build unified reciprocating slide/bolt carrier group (supports both single node and multi-node rifles)
+  let slideGroup: THREE.Group | null = null;
+  if (slidePrimary) {
+    if (weaponId !== 'pulse') {
+      const boltParts = findNodesMatching(sceneRoot, [
+        'charging handle',
+        'port / recessed moving occlusion face',
+      ]);
+      const grp = new THREE.Group();
+      root.add(grp);
+      for (const part of boltParts) {
+        grp.attach(part);
+      }
+      slideGroup = grp;
+    } else {
+      slideGroup = slidePrimary as THREE.Group;
+    }
+  }
+
+  // Build unified detachable magazine group (combines multi-mesh lowers without detaching fixed magwell collar)
+  let magGroup: THREE.Group | null = null;
+  const directMag = findNodeByNames(sceneRoot, ['GL_Magazine']);
+  if (directMag) {
+    magGroup = directMag as THREE.Group;
+  } else {
+    const magParts = findNodesMatching(sceneRoot, [
+      'lower box / single exterior shell',
+      'lower box / edge seam',
+      'lower box / restrained base lip',
+      'magazine / centered rear backing plate',
+    ]);
+    if (magParts.length > 0) {
+      const grp = new THREE.Group();
+      root.add(grp);
+      for (const part of magParts) {
+        grp.attach(part);
+      }
+      magGroup = grp;
+    }
+  }
+
+  root.updateMatrixWorld(true);
+
+  const defaultSlidePos = slideGroup ? slideGroup.position.clone() : undefined;
+  const slideAxisLocal = slideGroup
+    ? computeParentLocalAxis(slideGroup, rootWorldInv, new THREE.Vector3(0, 0, 1), 1)
     : undefined;
 
-  const defaultMagPos = magNode ? magNode.position.clone() : new THREE.Vector3();
-  const magAxisLocal = magNode
-    ? computeParentLocalAxis(magNode, rootWorldInv, new THREE.Vector3(0, 1, 0), 1)
+  const defaultMagPos = magGroup ? magGroup.position.clone() : new THREE.Vector3();
+  const magAxisLocal = magGroup
+    ? computeParentLocalAxis(magGroup, rootWorldInv, new THREE.Vector3(0, 1, 0), 1)
     : undefined;
 
   const leftHandGroup = new THREE.Group();
@@ -210,10 +274,10 @@ export async function loadExternalWeaponRig(
   return {
     id: weaponId,
     root,
-    slideGroup: slideNode ? (slideNode as THREE.Group) : null,
+    slideGroup,
     boltGroup: null,
     pumpGroup: null,
-    magGroup: magNode ? (magNode as THREE.Group) : null,
+    magGroup,
     leftHandGroup,
     muzzleAnchor,
     ejectionAnchor,
@@ -221,7 +285,7 @@ export async function loadExternalWeaponRig(
     defaultMagPos,
     defaultLeftHandPos,
     defaultPumpZ: 0,
-    defaultSlideZ: slideNode ? slideNode.position.z : 0,
+    defaultSlideZ: slideGroup ? slideGroup.position.z : 0,
     defaultBoltZ: 0,
     defaultSlidePos,
     slideAxisLocal,

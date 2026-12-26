@@ -355,6 +355,14 @@ function detachSocketFromRoom(ws: WebSocket): void {
     player.socket = null;
     player.connected = false;
     player.lastSeenAt = Date.now();
+    // Auto-transfer host to an active connected player so room never gets stuck
+    if (room.hostId === player.id) {
+      const nextHost = Array.from(room.players.values()).find((p) => p.id !== player.id && p.connected);
+      if (nextHost) {
+        room.hostId = nextHost.id;
+        room.lastEvent = `${nextHost.name} agora é o anfitrião.`;
+      }
+    }
     broadcastRoomState(room);
   }
 }
@@ -624,10 +632,12 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       let target: InternalPlayer | null = null;
       if (rawQuality !== 'miss') {
         if (typeof msg.targetId === 'string' && room.players.has(msg.targetId) && msg.targetId !== player.id) {
-          target = room.players.get(msg.targetId)!;
-        } else {
+          const candidate = room.players.get(msg.targetId)!;
+          if (candidate.connected && candidate.alive) target = candidate;
+        }
+        if (!target) {
           for (const candidate of room.players.values()) {
-            if (candidate.id !== player.id && candidate.alive) {
+            if (candidate.id !== player.id && candidate.connected && candidate.alive) {
               target = candidate;
               break;
             }
@@ -822,10 +832,18 @@ async function startServer() {
     res.json({ code: room.code, players: room.players.size, status: room.status });
   });
 
+  const server = http.createServer(app);
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: !hmrDisabled,
+        ws: { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -839,14 +857,33 @@ async function startServer() {
     }
   }
 
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+
+  server.on('upgrade', (req, socket, head) => {
+    const pathname = (req.url || '').split('?')[0];
+    if (pathname === '/ws') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } else if (isProduction) {
+      socket.destroy();
+    }
+  });
 
   wss.on('connection', (ws) => {
     // Disable TCP Nagle buffering so real-time shot/death packets leave immediately
     const rawSock = (ws as unknown as { _socket?: { setNoDelay?: (on: boolean) => void } })._socket;
     rawSock?.setNoDelay?.(true);
+    let msgWindowStart = Date.now();
+    let msgCount = 0;
     ws.on('message', (data) => {
+      const now = Date.now();
+      if (now - msgWindowStart >= 1000) {
+        msgWindowStart = now;
+        msgCount = 0;
+      }
+      msgCount += 1;
+      if (msgCount > 60) return;
       handleMessage(ws, data.toString());
     });
     ws.on('close', () => {

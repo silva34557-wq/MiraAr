@@ -500,6 +500,14 @@ class SoundEngine {
     this.makeMetalClack(4600, 0.022, 0.24, 0);
   }
 
+  public playLowAmmoTick(remaining: number, maxAmmo: number): void {
+    const threshold = maxAmmo <= 8 ? 1 : 3;
+    if (remaining <= 0 || remaining > threshold) return;
+    // Pitch climbs subtly on the final round to cue magazine exhaustion
+    const pitch = remaining === 1 ? 3900 : 3000 + (threshold - remaining) * 320;
+    this.makeMetalClack(pitch, 0.018, 0.14, 0.022);
+  }
+
   public playChargeWarning(): void {
     this.playTone(620, 0.08, 'sine', 0.06, 0);
     this.playTone(780, 0.09, 'sine', 0.07, 0.09);

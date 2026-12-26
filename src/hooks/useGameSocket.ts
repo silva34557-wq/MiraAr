@@ -13,11 +13,44 @@ interface UseGameSocketOptions {
   onRoomSync?: (room: RoomSnapshot, playerId: string | null) => void;
 }
 
+const SESSION_STORAGE_KEY = 'mira_ar_session';
+
+interface SavedSession {
+  code: string;
+  playerId: string;
+  name: string;
+  vestColor: string;
+  weapon: string;
+}
+
+function loadSavedSession(): SavedSession | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedSession;
+    if (parsed && typeof parsed.code === 'string' && typeof parsed.playerId === 'string') {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function persistSession(session: SavedSession | null): void {
+  try {
+    if (session) sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+    else sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function useGameSocket(options: UseGameSocketOptions = {}) {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
-  const activeSessionRef = useRef<{ code: string; playerId: string; name: string; vestColor: string; weapon: string } | null>(null);
+  const activeSessionRef = useRef<SavedSession | null>(loadSavedSession());
   const playerIdRef = useRef<string | null>(null);
   const callbacksRef = useRef(options);
   callbacksRef.current = options;
@@ -36,13 +69,15 @@ export function useGameSocket(options: UseGameSocketOptions = {}) {
     if (!myId) return;
     const me = nextRoom.players.find((p) => p.id === myId);
     if (me) {
-      activeSessionRef.current = {
+      const nextSession: SavedSession = {
         code: nextRoom.code,
         playerId: myId,
         name: me.name,
         vestColor: me.vestColor,
         weapon: me.weapon,
       };
+      activeSessionRef.current = nextSession;
+      persistSession(nextSession);
     }
   };
 
@@ -106,6 +141,10 @@ export function useGameSocket(options: UseGameSocketOptions = {}) {
         syncSessionFromRoom(msg.room, playerIdRef.current);
       } else if (msg.type === 'room:error') {
         setError(msg.message);
+        if (msg.message.toLowerCase().includes('não encontrada')) {
+          activeSessionRef.current = null;
+          persistSession(null);
+        }
       } else if (msg.type === 'combat:shot') {
         callbacksRef.current.onShotEvent?.(msg);
       } else if (msg.type === 'reload:result') {
@@ -168,6 +207,7 @@ export function useGameSocket(options: UseGameSocketOptions = {}) {
 
   const leaveRoom = useCallback(() => {
     activeSessionRef.current = null;
+    persistSession(null);
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;

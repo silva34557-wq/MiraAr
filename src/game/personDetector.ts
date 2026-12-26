@@ -30,6 +30,8 @@ export class PersonDetector {
   private lastDetectMs = 0;
   private lastVideoTs = 0;
   private lastBoxes: DetectedPersonBox[] = [];
+  private retries = 0;
+  private lastFailAt = 0;
 
   constructor() {
     this.canvas = document.createElement('canvas');
@@ -43,8 +45,11 @@ export class PersonDetector {
   }
 
   public ensureLoaded(): void {
-    if (this.status === 'ready' || this.status === 'loading' || this.status === 'error') return;
+    if (this.status === 'ready' || this.status === 'loading') return;
     if (this.initPromise) return;
+    if (this.status === 'error') {
+      if (this.retries >= 3 || Date.now() - this.lastFailAt < 4000) return;
+    }
     this.status = 'loading';
     this.initPromise = this.loadInternal();
   }
@@ -77,8 +82,11 @@ export class PersonDetector {
         });
       }
       this.status = 'ready';
+      this.retries = 0;
     } catch {
       this.status = 'error';
+      this.retries += 1;
+      this.lastFailAt = Date.now();
       this.detector = null;
     } finally {
       this.initPromise = null;

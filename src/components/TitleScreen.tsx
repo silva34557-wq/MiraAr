@@ -1,4 +1,5 @@
 import { Crosshair, Target, Users, Volume2, VolumeX } from 'lucide-react';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface TitleScreenProps {
   muted: boolean;
@@ -43,8 +44,9 @@ export function TitleScreen({
         aria-hidden="true"
       />
 
-      {/* Mute button in top-right corner */}
-      <div className="absolute right-5 top-5 z-20 flex items-center gap-3">
+      {/* PWA install & Mute buttons in top-right corner */}
+      <div className="absolute right-5 top-5 z-20 flex items-center gap-2.5">
+        <PWAInstallButton />
         <button
           type="button"
           onClick={onToggleMute}

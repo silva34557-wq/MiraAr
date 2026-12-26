@@ -7,6 +7,7 @@ import { loadExternalWeaponRig } from './gltfWeaponLoader';
 
 const EXTERNAL_WEAPON_MODELS: Partial<Record<WeaponId, { url: string; targetLength: number }>> = {
   pulse: { url: '/models/pulse.glb', targetLength: 0.28 },
+  carbine: { url: '/models/carbine.glb', targetLength: 0.72 },
 };
 
 export interface WeaponStageInputState {
@@ -18,6 +19,7 @@ export interface WeaponStageInputState {
   reticleY: number; // 0..1
   swayX: number; // gyro / parallax
   swayY: number;
+  runIntensity?: number; // 0..1 accelerometer motion
   adsActive?: boolean;
   videoEl: HTMLVideoElement | null;
 }
@@ -126,6 +128,7 @@ export class WeaponStage3D {
   private curSwayX = 0;
   private curSwayY = 0;
   private curAds = 0;
+  private curRun = 0;
   private curTime = 0;
   private lightSampleTimer = 0;
   private targetAmbientGain = 1.0;
@@ -493,12 +496,20 @@ export class WeaponStage3D {
     this.curAds = THREE.MathUtils.damp(this.curAds, state.adsActive ? 1 : 0, 14, dt);
     this.swayGroup.visible = this.curAds < 0.65;
 
+    // Physical movement sprint bob driven by phone accelerometer (damped out in ADS)
+    const targetRun = Math.max(0, Math.min(1, state.runIntensity ?? 0)) * (1 - this.curAds * 0.85);
+    this.curRun = THREE.MathUtils.damp(this.curRun, targetRun, 7, dt);
+
     // Mount weapon naturally at lower-right shoulder, keeping full gun & hands cleanly visible above mobile HUD
     const baseX = (isPortrait ? 0.045 : 0.125) * (1 - this.curAds * 0.72);
     const baseY = (isPortrait ? -0.14 : -0.11) - this.curAds * 0.08;
     const baseZ = (isPortrait ? -0.56 : -0.46) + this.curAds * 0.08;
     const breathX = Math.sin(this.curTime * 1.35) * 0.004;
     const breathY = Math.cos(this.curTime * 2.0) * 0.0035;
+    const stride = this.curTime * 9.5;
+    const runBobX = Math.sin(stride) * 0.014 * this.curRun;
+    const runBobY = (Math.abs(Math.cos(stride)) - 0.5) * 0.016 * this.curRun;
+    const runRoll = Math.sin(stride) * 0.045 * this.curRun;
 
     // Reload choreography (tilt, mag drop, bolt rack, shell flash)
     const rp = state.reloadProgress;
@@ -541,14 +552,14 @@ export class WeaponStage3D {
     const swapRoll = state.swapProgress * 0.45;
 
     this.pivotGroup.position.set(
-      baseX + breathX + this.curSwayX,
-      baseY + breathY + this.curSwayY + reloadDropY + swapDropY,
+      baseX + breathX + runBobX + this.curSwayX,
+      baseY + breathY + runBobY + this.curSwayY + reloadDropY + swapDropY,
       baseZ + this.recoilKick,
     );
     this.pivotGroup.rotation.set(
       this.curPitch + this.recoilPitch,
       this.curYaw,
-      reloadRoll + swapRoll,
+      reloadRoll + swapRoll + runRoll,
       'YXZ',
     );
 
