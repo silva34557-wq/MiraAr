@@ -99,6 +99,38 @@ function requestSensorPermissions(): void {
   }
 }
 
+/**
+ * Projects the device rear camera optical axis (local -Z) through the W3C DeviceOrientation
+ * Z-X'-Y'' intrinsic Euler rotation matrix onto the Earth East-North horizontal plane.
+ * Avoids upright gimbal lock near beta = 90° and automatically works in portrait & landscape.
+ */
+function computeRearCameraHeadingDeg(alphaDeg: number, betaDeg: number, gammaDeg: number): number | null {
+  const degToRad = Math.PI / 180;
+  const a = alphaDeg * degToRad;
+  const b = betaDeg * degToRad;
+  const g = gammaDeg * degToRad;
+
+  const ca = Math.cos(a);
+  const sa = Math.sin(a);
+  const cb = Math.cos(b);
+  const sb = Math.sin(b);
+  const cg = Math.cos(g);
+  const sg = Math.sin(g);
+
+  // Rear camera optical axis is local (0, 0, -1) transformed by Rz(a) * Rx(b) * Ry(g)
+  const eastX = -ca * sg - sa * sb * cg;
+  const northY = -sa * sg + ca * sb * cg;
+
+  // If phone is nearly flat (looking straight up/down), horizontal projection is ill-conditioned
+  if (Math.hypot(eastX, northY) < 0.18) {
+    return null;
+  }
+
+  let heading = (Math.atan2(eastX, northY) * 180) / Math.PI;
+  if (heading < 0) heading += 360;
+  return heading;
+}
+
 export default function App() {
   const [inviteCode] = useState<string | null>(() => getInviteCodeFromUrl());
   const [screen, setScreen] = useState<AppScreen>('title');
@@ -331,48 +363,70 @@ export default function App() {
           });
         }
       } else {
-        // Opponent fired: mirror weapon-specific muzzle flare, incoming/whizzing tracers & distance-panned gunshot audio!
+        // Opponent fired: mirror weapon-specific muzzle flare at opponent's phone & accurate incoming direction
         const spec = WEAPONS[ev.weapon];
         const visionState = visionRef.current?.getCurrent();
         const r = roomRef.current;
+        const myPvp = r?.players.find((p) => p.id === myId);
+        const myWeapon = myPvp?.weapon ?? weaponRef.current;
         const aliveOps = r?.players.filter((p) => p.id !== myId && p.alive) ?? [];
         const matchedTarget =
           visionState?.all.find((t) => t.id === ev.shooterId && t.locked) ??
           (aliveOps.length === 1 && visionState?.primary?.locked ? visionState.primary : null);
 
+        const isVisible = Boolean(matchedTarget && matchedTarget.locked);
+        // Phone (weapon representation) is held centered in front of opponent's upper chest/chin
+        const fx = isVisible
+          ? Math.max(0.06, Math.min(0.94, matchedTarget!.cx + matchedTarget!.w * 0.03))
+          : 0.5;
+        const fy = isVisible
+          ? Math.max(0.08, Math.min(0.92, matchedTarget!.y + matchedTarget!.h * 0.27))
+          : 0.5;
+
+        // Horizontal FOV (~60deg / zoom): maps visible camera position accurately to frontal top sector
+        const horizFovRad = 1.05 / Math.max(1, getEffectiveZoom(myWeapon));
         let angRad = -Math.PI * 0.5;
-        if (typeof ev.hitAngleRad === 'number') {
-          angRad = ev.hitAngleRad;
+        let hasCompassDir = false;
+
+        if (isVisible) {
+          angRad = -Math.PI * 0.5 + (matchedTarget!.cx - 0.5) * horizFovRad;
         } else if (typeof ev.shooterHeadingDeg === 'number' && headingDegRef.current !== null) {
           const incomingBearing = (ev.shooterHeadingDeg + 180) % 360;
           const relDeg = ((incomingBearing - headingDegRef.current + 540) % 360) - 180;
           angRad = -Math.PI * 0.5 + (relDeg * Math.PI) / 180;
+          hasCompassDir = true;
+        } else if (typeof ev.hitAngleRad === 'number') {
+          angRad = ev.hitAngleRad;
+          hasCompassDir = true;
         }
 
-        const isVisible = Boolean(matchedTarget && matchedTarget.locked);
-        const fx = isVisible
-          ? Math.max(0.06, Math.min(0.94, matchedTarget!.cx + matchedTarget!.w * 0.14))
-          : Math.max(0.03, Math.min(0.97, 0.5 + Math.cos(angRad) * 0.45));
-        const fy = isVisible
-          ? Math.max(0.08, Math.min(0.92, matchedTarget!.y + matchedTarget!.h * 0.34))
-          : Math.max(0.05, Math.min(0.95, 0.5 + Math.sin(angRad) * 0.45));
+        const flareX = isVisible
+          ? fx
+          : hasCompassDir
+            ? Math.max(0.04, Math.min(0.96, 0.5 + Math.cos(angRad) * 0.44))
+            : 0.5;
+        const flareY = isVisible
+          ? fy
+          : hasCompassDir
+            ? Math.max(0.06, Math.min(0.94, 0.5 + Math.sin(angRad) * 0.44))
+            : 0.14;
 
-        const distScale = Math.max(0.55, Math.min(1.45, 5.2 / Math.max(1.8, ev.distanceM || 6)));
+        const distScale = Math.max(0.6, Math.min(1.5, 5.2 / Math.max(1.8, ev.distanceM || 6)));
         const flareDur =
           ev.weapon === 'rifle'
-            ? 0.2
+            ? 0.22
             : ev.weapon === 'scatter'
-              ? 0.17
+              ? 0.18
               : ev.weapon === 'carbine'
-                ? 0.13
-                : 0.11;
+                ? 0.14
+                : 0.12;
 
         flaresRef.current.push({
-          x: fx,
-          y: fy,
+          x: flareX,
+          y: flareY,
           weapon: ev.weapon,
           color: spec.beamColor,
-          scale: distScale * (isVisible ? 1 : 0.85),
+          scale: distScale * (isVisible ? 1.05 : 0.85),
           life: flareDur,
           maxLife: flareDur,
           seed: Math.random() * Math.PI * 2,
@@ -380,47 +434,26 @@ export default function App() {
           angleRad: angRad,
         });
 
-        // Spawn incoming tracer(s) matching opponent's weapon caliber & pellet count
-        const tracerCount = spec.pellets;
-        const tracerLife = ev.weapon === 'rifle' ? 0.25 : ev.weapon === 'scatter' ? 0.15 : 0.13;
-        const tracerWidth =
-          ev.weapon === 'rifle'
-            ? 4.6
-            : ev.weapon === 'scatter'
-              ? 3.2
-              : ev.weapon === 'carbine'
-                ? 3.0
-                : 2.3;
-        const hitsMe = ev.targetId === myId && !ev.outOfRange;
-
-        for (let i = 0; i < tracerCount; i++) {
-          const spreadFactor = Math.max(0.025, spec.spread * (hitsMe ? 1.8 : 2.6));
-          const sx = (Math.random() - 0.5) * spreadFactor;
-          const sy = (Math.random() - 0.5) * spreadFactor;
-          const toX = hitsMe
-            ? ev.blocked
-              ? 0.5 + sx * 0.8
-              : 0.5 + sx
-            : Math.max(0.04, Math.min(0.96, (fx < 0.5 ? 0.78 : 0.22) + sx * 1.4));
-          const toY = hitsMe
-            ? ev.blocked
-              ? 0.58 + sy * 0.8
-              : 0.84 + sy * 0.6
-            : Math.max(0.06, Math.min(0.94, fy + 0.28 + sy * 1.4));
-
-          beamsRef.current.push({
-            fromX: fx,
-            fromY: fy,
-            toX,
-            toY,
-            color: spec.beamColor,
-            life: tracerLife,
-            maxLife: tracerLife,
-            width: tracerWidth,
-          });
+        // Subtle radial muzzle sparks right at opponent's phone (no fake sideways cross-screen lasers)
+        if (isVisible) {
+          const sparkCount = ev.weapon === 'scatter' ? 8 : ev.weapon === 'rifle' ? 6 : 4;
+          for (let i = 0; i < sparkCount; i++) {
+            const ang = (Math.PI * 2 * i) / sparkCount + (Math.random() - 0.5) * 0.7;
+            const spd = (0.14 + Math.random() * 0.18) * distScale;
+            particlesRef.current.push({
+              x: flareX,
+              y: flareY,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd,
+              size: ev.weapon === 'rifle' ? 3.2 : 2.2,
+              color: spec.beamColor,
+              life: 0.12 + Math.random() * 0.08,
+              maxLife: 0.2,
+            });
+          }
         }
 
-        const stereoPan = isVisible ? (fx - 0.5) * 1.7 : Math.cos(angRad) * 0.85;
+        const stereoPan = isVisible ? (flareX - 0.5) * 1.7 : Math.cos(angRad) * 0.85;
         soundEngine.playRemoteShot(ev.weapon, ev.distanceM, stereoPan);
 
         if (ev.targetId === myId) {
@@ -714,10 +747,19 @@ export default function App() {
       const webkitCompass = (ev as DeviceOrientationEvent & { webkitCompassHeading?: number }).webkitCompassHeading;
       let heading: number | null = null;
       if (typeof webkitCompass === 'number' && Number.isFinite(webkitCompass)) {
-        heading = ((webkitCompass % 360) + 360) % 360;
-      } else if (typeof ev.alpha === 'number' && Number.isFinite(ev.alpha)) {
-        // Convert CCW device alpha into clockwise true compass bearing matching server hitAngleRad
-        heading = ((360 - ev.alpha) % 360 + 360) % 360;
+        const screenAngle =
+          typeof window.screen?.orientation?.angle === 'number' ? window.screen.orientation.angle : 0;
+        heading = ((webkitCompass + screenAngle) % 360 + 360) % 360;
+      } else if (
+        (isAbsoluteSource || ev.absolute === true) &&
+        typeof ev.alpha === 'number' &&
+        typeof ev.beta === 'number' &&
+        typeof ev.gamma === 'number' &&
+        Number.isFinite(ev.alpha) &&
+        Number.isFinite(ev.beta) &&
+        Number.isFinite(ev.gamma)
+      ) {
+        heading = computeRearCameraHeadingDeg(ev.alpha, ev.beta, ev.gamma);
       }
       if (heading === null) return;
       headingDegRef.current = heading;
@@ -726,7 +768,7 @@ export default function App() {
         lastSentHeading === null
           ? 360
           : Math.abs((((heading - lastSentHeading + 540) % 360) - 180));
-      if (now - lastSentAt >= 250 && delta >= 6) {
+      if (now - lastSentAt >= 120 && delta >= 4) {
         lastSentAt = now;
         lastSentHeading = heading;
         socket.send({ type: 'player:heading', headingDeg: Math.round(heading) });
@@ -1251,8 +1293,9 @@ export default function App() {
                 soundEngine.playIncomingHit(sim.gameOver);
                 damageFlashRef.current = 0.85;
                 shakeRef.current = Math.max(shakeRef.current, 10);
+                const horizFovRad = 1.05 / Math.max(1, getEffectiveZoom(sim.weapon));
                 damageArcsRef.current.push({
-                  angleRad: Math.atan2(sy - 0.5, sx - 0.5),
+                  angleRad: -Math.PI * 0.5 + (sx - 0.5) * horizFovRad,
                   life: 1.15,
                   maxLife: 1.15,
                 });
@@ -1369,8 +1412,9 @@ export default function App() {
         }));
 
         const aimY = adsActiveRef.current && spec.opticType !== 'none' ? 0.485 : 0.5;
+        // Run vision tracker in both color_ar and free_duel so opponent phone flares & damage direction stay anchored visually
         const visionOut =
-          pvpMode === 'color_ar' && visionRef.current
+          visionRef.current
             ? visionRef.current.processMulti(
                 camera.videoRef.current,
                 candidates,
@@ -1386,7 +1430,7 @@ export default function App() {
             : { primary: null, all: [] };
 
         const detected = visionOut.primary;
-        const nowLocked = Boolean(detected && detected.crosshairHit !== 'miss');
+        const nowLocked = pvpMode === 'color_ar' && Boolean(detected && detected.crosshairHit !== 'miss');
         if (nowLocked && !lastLockStateRef.current) {
           soundEngine.playLockChirp();
         }

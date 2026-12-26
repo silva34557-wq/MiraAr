@@ -686,8 +686,8 @@ function drawOpponentScopeGlints(ctx: CanvasRenderingContext2D, state: RenderFra
     const t = state.allTargets.find((cand) => cand.id === op.playerId && cand.locked);
     if (!t) continue;
 
-    const gx = (t.cx + t.w * 0.08) * w;
-    const gy = (t.y + t.h * 0.14) * h;
+    const gx = (t.cx + t.w * 0.03) * w;
+    const gy = (t.y + t.h * 0.22) * h;
     const pulse = 0.85 + 0.15 * Math.sin(nowMs * 0.015);
     const isSniper = spec.opticType === 'sniper';
     const r = (isSniper ? 26 : 14) * pulse;
